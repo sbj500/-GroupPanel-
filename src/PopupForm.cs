@@ -874,7 +874,10 @@ namespace GroupPanelApp
                     IntPtr targetH = rm.kind == 3 ? rm.hwnd : IntPtr.Zero;
                     ItemDef captured = rm.item;
                     HideNow();
-                    mgr.OpenItem(captured, targetH);
+                    if (Program.TabMode && captured.type != "url" && group != null)
+                        TabShellManager.OpenOrActivateItem(mgr, group, captured, targetH);
+                    else
+                        mgr.OpenItem(captured, targetH);
                     return;
                 }
             }
@@ -2019,7 +2022,23 @@ namespace GroupPanelApp
         private void ShowItemMenu(ItemDef it, Point screenPos)
         {
             ContextMenuStrip m = MakeStyledMenu();
-            m.Items.Add("立即打开 / 切换已有窗口", null, delegate { HideNow(); mgr.OpenItem(it, IntPtr.Zero); });
+            bool mergeMode = Program.TabMode && it.type != "url" && TabShellManager.ShouldMergeItem(it);
+            m.Items.Add(mergeMode ? "打开 / 切到标签页（合并进分组标签栏）" : "立即打开 / 切换已有窗口（当前为独立模式）", null, delegate
+            {
+                HideNow();
+                if (mergeMode && group != null) TabShellManager.OpenOrActivateItem(mgr, group, it, IntPtr.Zero);
+                else TabShellManager.OpenStandalone(mgr, group, it);
+            });
+            if (it.type != "url")
+            {
+                m.Items.Add(mergeMode ? "设为独立窗口打开（以后不再合并进标签栏）" : "设为合并进标签栏（以后自动合并并统一尺寸）", null, delegate
+                {
+                    HideNow();
+                    TabShellManager.SetItemStandaloneMode(mgr, it, mergeMode);
+                    Rebuild();
+                });
+                m.Items.Add("仅本次以普通独立窗口打开", null, delegate { HideNow(); TabShellManager.OpenStandalone(mgr, group, it); });
+            }
             if (it.type == "app")
             {
                 string hideText = it.track ? "✓ 已开启：隐藏该软件的任务栏图标" : "✗ 已关闭：隐藏该软件的任务栏图标";
@@ -2057,6 +2076,12 @@ namespace GroupPanelApp
         public void ShowMainMenu(Point screenPos)
         {
             ContextMenuStrip m = MakeStyledMenu();
+            m.Items.Add("打开分组标签栏（显示标签快速切换，合并运行中的软件）", null, delegate { HideNow(); if (group != null) TabShellManager.ShowGroupBar(mgr, group, true); });
+            m.Items.Add(Program.TabMode ? "✓ 标签页合并模式：开启（点击图标自动合并成标签）" : "✗ 标签页合并模式：关闭（点击图标普通独立打开）", null, delegate
+            {
+                Program.SetTabMode(!Program.TabMode, mgr.BaseDir);
+            });
+            m.Items.Add(new ToolStripSeparator());
             m.Items.Add("添加自定义软件 / 快捷方式…", null, delegate { AddShortcutFiles(); });
             m.Items.Add("添加网址…", null, delegate { AddUrl(); });
             m.Items.Add("新建二级分类…（在当前分组内部分类）", null, delegate { AddCategory(); });

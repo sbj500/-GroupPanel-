@@ -82,6 +82,7 @@ $mainArgs = @(
     "/resource:$stubSrc,GroupPanel.LauncherStub.cs",
     (Join-Path $srcDir 'GroupPanel.cs'),
     (Join-Path $srcDir 'PopupForm.cs'),
+    (Join-Path $srcDir 'TabShellForm.cs'),
     (Join-Path $srcDir 'TaskbarWatcher.cs')
 )
 Write-Host "正在编译 GroupPanel.exe ..." -ForegroundColor Cyan

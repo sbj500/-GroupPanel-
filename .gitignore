@@ -15,6 +15,7 @@ settings.json
 pos.txt
 glass.cfg
 hover.cfg
+standalone_items.txt
 run.log
 *.log
 异常日志.txt

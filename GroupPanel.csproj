@@ -45,6 +45,7 @@
   <ItemGroup>
     <Compile Include="src\GroupPanel.cs" />
     <Compile Include="src\PopupForm.cs" />
+    <Compile Include="src\TabShellForm.cs" />
     <Compile Include="src\TaskbarWatcher.cs" />
     <!-- LauncherStub.cs 是独立入口程序的源码模板，不作为主程序的编译单元，而是内嵌为资源，
          供便携版在运行时释放并由系统 csc 编译生成「分组入口\组名.exe」。LogicalName 必须与代码读取名一致。 -->

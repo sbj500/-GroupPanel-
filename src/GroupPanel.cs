@@ -14,6 +14,10 @@ using System.Web.Script.Serialization;
 using Accessibility;
 using System.Windows.Forms;
 
+[assembly: AssemblyVersion("2.0.0.0")]
+[assembly: AssemblyFileVersion("2.0.0.0")]
+[assembly: AssemblyInformationalVersion("2.0.0")]
+
 namespace GroupPanelApp
 {
     public class ItemDef
@@ -121,6 +125,7 @@ namespace GroupPanelApp
 
         [DllImport("user32.dll")] public static extern bool DestroyIcon(IntPtr hIcon);
         [DllImport("user32.dll")] public static extern bool SetProcessDpiAwarenessContext(IntPtr value);
+        [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
         [DllImport("user32.dll")] public static extern bool ReleaseCapture();
@@ -424,14 +429,14 @@ namespace GroupPanelApp
 
                 List<KeyValuePair<string, string>> locs = new List<KeyValuePair<string, string>>();
                 string[] candDirs = new string[] {
-
+                    @"D:\类桌面\类桌面放置",
                     Environment.GetFolderPath(Environment.SpecialFolder.Desktop),
                     Environment.GetFolderPath(Environment.SpecialFolder.CommonDesktopDirectory),
                     Environment.GetFolderPath(Environment.SpecialFolder.StartMenu) + @"\Programs",
                     Environment.GetFolderPath(Environment.SpecialFolder.CommonStartMenu) + @"\Programs",
                     Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData) + @"\Microsoft\Internet Explorer\Quick Launch\User Pinned\TaskBar"
                 };
-                string[] candNames = new string[] { "桌面", "公共桌面", "开始菜单（当前用户）", "开始菜单（所有用户）", "任务栏已固定的快捷方式" };
+                string[] candNames = new string[] { "类桌面放置 (D:\\类桌面\\类桌面放置)", "桌面", "公共桌面", "开始菜单（当前用户）", "开始菜单（所有用户）", "任务栏已固定的快捷方式" };
                 for (int i = 0; i < candDirs.Length; i++)
                 {
                     string p = Environment.ExpandEnvironmentVariables(candDirs[i]);
@@ -854,6 +859,8 @@ namespace GroupPanelApp
 
         public bool IsItemRunning(ItemDef it)
         {
+            // 标签栏托管的存活窗口（含 SW_HIDE 的后台标签）优先视为运行中，避免切到后台后面板显示未运行
+            try { if (TabShellManager.GetAliveManagedWindows(it).Count > 0) return true; } catch { }
             RefreshProcSnapshot(false);
             foreach (string nm in GetTrackNamesForItem(it))
             {
@@ -901,7 +908,8 @@ namespace GroupPanelApp
             if (it == null || string.IsNullOrEmpty(it.name) || string.IsNullOrEmpty(title)) return false;
             string t = title.Trim();
             string n = it.name.Trim();
-            if (n.Length < 2 || t.Length == 0) return false;
+            if (n.Length < 1 || t.Length == 0) return false;
+            if (n.Length == 1) return string.Equals(t, n, StringComparison.OrdinalIgnoreCase); // 单字符名称（如 X）只做精确匹配防误配
             if (string.Equals(t, n, StringComparison.OrdinalIgnoreCase)) return true;
             if (t.StartsWith(n, StringComparison.OrdinalIgnoreCase)) return true;
             if (t.EndsWith(" - " + n, StringComparison.OrdinalIgnoreCase)) return true;
@@ -925,7 +933,7 @@ namespace GroupPanelApp
                     if (shared) pidsShared.Add(id); else pidsNormal.Add(id);
                 }
             }
-            if (pidsNormal.Count == 0 && pidsShared.Count == 0) return result;
+            if (pidsNormal.Count == 0 && pidsShared.Count == 0) return MergeManagedTabWindows(it, result);
 
             foreach (IntPtr h in NativeHelper.GetAllTopWindows())
             {
@@ -942,6 +950,20 @@ namespace GroupPanelApp
                 }
                 result.Add(h);
             }
+            return MergeManagedTabWindows(it, result);
+        }
+
+        // 把标签栏托管的后台隐藏窗口并入结果（去重），保证切到后台的软件仍能被面板识别与切回
+        private List<IntPtr> MergeManagedTabWindows(ItemDef it, List<IntPtr> result)
+        {
+            try
+            {
+                foreach (IntPtr h in TabShellManager.GetAliveManagedWindows(it))
+                {
+                    if (!result.Contains(h)) result.Add(h);
+                }
+            }
+            catch { }
             return result;
         }
         private bool IsUsableWindow(IntPtr h)
@@ -1068,7 +1090,9 @@ namespace GroupPanelApp
                 {
                     Rectangle wa = Screen.PrimaryScreen.WorkingArea;
                     int nw = Math.Min(960, wa.Width - 80), nh = Math.Min(640, wa.Height - 80);
-                    Win32.SetWindowPos(hWnd, IntPtr.Zero, wa.Left + (wa.Width - nw) / 2, wa.Top + (wa.Height - nh) / 2, nw, nh, 0x0040);
+                    IntPtr prevCtx = Win32.SetThreadDpiAwarenessContext(new IntPtr(-4));
+                    try { Win32.SetWindowPos(hWnd, IntPtr.Zero, wa.Left + (wa.Width - nw) / 2, wa.Top + (wa.Height - nh) / 2, nw, nh, 0x0040); } catch { }
+                    finally { Win32.SetThreadDpiAwarenessContext(prevCtx); }
                 }
                 // 置顶恢复后再确保一次隐藏样式（部分应用恢复窗口时会重建扩展样式）
                 TickHideWindows();
@@ -1346,6 +1370,7 @@ namespace GroupPanelApp
         internal static PopupForm popup;
         internal static TaskbarWatcher watcher;
         public static bool HoverEnabled = true;
+        public static bool TabMode = true; // 标签页合并模式：从分组面板点击软件自动合并进分组标签栏（浏览器式标签切换）
         internal static DateTime lastHoverOpenTime = DateTime.MinValue;
         private static int anchorSyncTick = 0;
         private static NotifyIcon trayIcon;
@@ -1390,20 +1415,35 @@ namespace GroupPanelApp
                     {
                         float v; if (float.TryParse(m.Groups[1].Value, out v)) CustomUiScale = (v >= 0.75f && v <= 2.5f) ? v : 0f;
                     }
+                    Match mt = Regex.Match(txt, "\"tabMode\"\\s*:\\s*(true|false)", RegexOptions.IgnoreCase);
+                    if (mt.Success) TabMode = string.Equals(mt.Groups[1].Value, "true", StringComparison.OrdinalIgnoreCase);
+                    else TabMode = true; // 缺省开启标签页合并模式
                 }
             }
             catch { CustomUiScale = 0f; }
         }
 
-        public static void SetUiScale(float scale, string baseDir)
+        public static void SaveUiAndTabSettings(string baseDir)
         {
-            CustomUiScale = (scale >= 0.75f && scale <= 2.5f) ? scale : 0f;
             try
             {
-                string json = "{\"uiScale\": " + CustomUiScale.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + "}";
+                string json = "{\"uiScale\": " + CustomUiScale.ToString("0.##", System.Globalization.CultureInfo.InvariantCulture) + ", \"tabMode\": " + (TabMode ? "true" : "false") + "}";
                 File.WriteAllText(UiScaleConfigPath(baseDir), json, Encoding.UTF8);
             }
             catch { }
+        }
+
+        public static void SetTabMode(bool enabled, string baseDir)
+        {
+            TabMode = enabled;
+            SaveUiAndTabSettings(baseDir);
+            if (!enabled) TabShellManager.CollapseAllBars();
+        }
+
+        public static void SetUiScale(float scale, string baseDir)
+        {
+            CustomUiScale = (scale >= 0.75f && scale <= 2.5f) ? scale : 0f;
+            SaveUiAndTabSettings(baseDir);
             // DPI 变化后清掉旧尺寸图标缓存，保证下次绘制用高清图
             try { if (mgr != null) mgr.ClearBitmapCache(); } catch { }
         }
@@ -1554,7 +1594,40 @@ namespace GroupPanelApp
                             if (watcher != null) watcher.SuppressCurrentHover(g.name);
                         }
                     }
-                }                else if (cmd.StartsWith("OPEN:"))
+                }
+                else if (cmd.StartsWith("TABSHOW:"))
+                {
+                    string gname = cmd.Substring(8).Trim();
+                    GroupDef g = mgr.FindGroup(gname);
+                    if (g != null) { if (popup != null && popup.Visible) popup.HideNow(); TabShellManager.ShowGroupBar(mgr, g, true); }
+                }
+                else if (cmd.StartsWith("TABOPEN:"))
+                {
+                    string body = cmd.Substring(8);
+                    int sep = body.IndexOf('|');
+                    if (sep > 0)
+                    {
+                        GroupDef g = mgr.FindGroup(body.Substring(0, sep).Trim());
+                        string iname = body.Substring(sep + 1).Trim();
+                        if (g != null)
+                        {
+                            foreach (ItemDef it in g.items)
+                            {
+                                if (string.Equals(it.name, iname, StringComparison.OrdinalIgnoreCase))
+                                {
+                                    if (popup != null && popup.Visible) popup.HideNow();
+                                    TabShellManager.OpenOrActivateItem(mgr, g, it, IntPtr.Zero);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                else if (cmd == "TABCOLLAPSE")
+                {
+                    TabShellManager.CollapseAllBars();
+                }
+                else if (cmd.StartsWith("OPEN:"))
                 {
                     string body = cmd.Substring(5);
                     int sep = body.IndexOf('|');
@@ -1864,6 +1937,20 @@ namespace GroupPanelApp
         {
             mouseHookProc = delegate(int nCode, IntPtr wParam, IntPtr lParam)
             {
+                if (nCode >= 0)
+                {
+                    // 外部软件标题栏拖入标签栏合并：无论面板是否弹出都转发（钩子内仅做轻量记录与异步派发）
+                    int gm = wParam.ToInt32();
+                    if (gm == 0x0201 || gm == 0x0202)
+                    {
+                        try
+                        {
+                            MSLLHOOKSTRUCT hs0 = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
+                            TabShellManager.OnGlobalMouse(gm, hs0.ptX, hs0.ptY);
+                        }
+                        catch { }
+                    }
+                }
                 if (nCode >= 0 && popup != null && !popup.IsDisposed && popup.Visible)
                 {
                     int msgId = wParam.ToInt32();
