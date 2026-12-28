@@ -15,6 +15,7 @@ settings.json
 pos.txt
 glass.cfg
 hover.cfg
+panel_size.cfg
 standalone_items.txt
 run.log
 *.log

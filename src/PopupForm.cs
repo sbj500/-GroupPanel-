@@ -104,8 +104,23 @@ namespace GroupPanelApp
         private string pressedKey = "";
 
         // 固定按钮矩形（每次 OnResize / OnPaint 同步）
-        private Rectangle rBtnAdd, rBtnUrl, rBtnCat, rBtnMore, rBtnClose;
+        private Rectangle rBtnAdd, rBtnUrl, rBtnCat, rBtnMore, rBtnClose, topDockRect;
         private Rectangle rBtnManage, rBtnRestore, rBtnPin;
+
+        // 2.1：二级分类底栏。activeCategory=null 表示全部，空字符串表示未分类，其余为分类名
+        private class CategoryTabModel { public string Key; public string Text; public Rectangle Rect; }
+        private string activeCategory = null;
+        private List<CategoryTabModel> categoryTabs = new List<CategoryTabModel>();
+        private Rectangle categoryViewport = Rectangle.Empty, rCatPrev, rCatNext, categoryDockRect;
+        private int categoryScroll = 0;
+        private bool categoryOverflow = false;
+
+        // 无边框面板边缘拉伸与尺寸记忆
+        private Size customPanelSize = Size.Empty;
+        private bool panelResizing = false;
+        private int resizeEdges = 0; // 1=左 2=右 4=上 8=下
+        private Point resizeStartMouse;
+        private Rectangle resizeStartBounds;
 
         public void BeginHold() { holdCount++; }
         public void EndHold() { if (holdCount > 0) holdCount--; }
@@ -138,6 +153,8 @@ namespace GroupPanelApp
             Font = F(9.5f);
             AutoScaleMode = AutoScaleMode.None;
             ClientSize = new Size(Program.S(400), Program.S(460));
+            customPanelSize = ReadPanelSize();
+            if (!customPanelSize.IsEmpty) ClientSize = customPanelSize;
             KeyPreview = true;
 
             try
@@ -158,6 +175,28 @@ namespace GroupPanelApp
         private int S(int v) { return Program.S(v); }
 
         private string GlassCfgPath { get { return Path.Combine(mgr.BaseDir, "glass.cfg"); } }
+        private string PanelSizeCfgPath { get { return Path.Combine(mgr.BaseDir, "panel_size.cfg"); } }
+
+        private Size ReadPanelSize()
+        {
+            try
+            {
+                string s = File.ReadAllText(PanelSizeCfgPath, EncodingUTF8()).Trim();
+                string[] a = s.Split('x', 'X', ',');
+                int w, h;
+                if (a.Length == 2 && int.TryParse(a[0], out w) && int.TryParse(a[1], out h) && w >= S(320) && h >= S(300)) return new Size(w, h);
+            }
+            catch { }
+            return Size.Empty;
+        }
+
+        private void SavePanelSize()
+        {
+            try { File.WriteAllText(PanelSizeCfgPath, Width.ToString() + "x" + Height.ToString(), EncodingUTF8()); } catch { }
+            customPanelSize = new Size(Width, Height);
+            UpdateWindowRegion();
+            Invalidate(true);
+        }
 
         private bool LoadGlassTheme()
         {
@@ -196,7 +235,55 @@ namespace GroupPanelApp
         {
             base.OnResize(e);
             UpdateWindowRegion();
+            ComputeFixedButtons();
+            int maxS = MaxScroll();
+            if (targetScroll > maxS) targetScroll = maxS;
+            if (scrollOffset > maxS) scrollOffset = maxS;
             Invalidate(true);
+        }
+
+        private int GetResizeEdges(Point pt)
+        {
+            int m = Math.Max(6, S(7));
+            int edges = 0;
+            if (pt.X <= m) edges |= 1;
+            else if (pt.X >= ClientSize.Width - m) edges |= 2;
+            if (pt.Y <= m) edges |= 4;
+            else if (pt.Y >= ClientSize.Height - m) edges |= 8;
+            return edges;
+        }
+
+        private Cursor CursorForResizeEdges(int edges)
+        {
+            bool l = (edges & 1) != 0, r = (edges & 2) != 0, t = (edges & 4) != 0, b = (edges & 8) != 0;
+            if ((l && t) || (r && b)) return Cursors.SizeNWSE;
+            if ((r && t) || (l && b)) return Cursors.SizeNESW;
+            if (l || r) return Cursors.SizeWE;
+            return Cursors.SizeNS;
+        }
+
+        private void UpdatePanelResize()
+        {
+            if (!panelResizing) return;
+            Point now = Cursor.Position;
+            int dx = now.X - resizeStartMouse.X, dy = now.Y - resizeStartMouse.Y;
+            Rectangle b = resizeStartBounds;
+            int left = b.Left, top = b.Top, right = b.Right, bottom = b.Bottom;
+            if ((resizeEdges & 1) != 0) left += dx;
+            if ((resizeEdges & 2) != 0) right += dx;
+            if ((resizeEdges & 4) != 0) top += dy;
+            if ((resizeEdges & 8) != 0) bottom += dy;
+
+            int minW = S(320), minH = S(300);
+            if (right - left < minW) { if ((resizeEdges & 1) != 0) left = right - minW; else right = left + minW; }
+            if (bottom - top < minH) { if ((resizeEdges & 4) != 0) top = bottom - minH; else bottom = top + minH; }
+
+            Rectangle wa = Screen.FromRectangle(b).WorkingArea;
+            if (left < wa.Left) left = wa.Left;
+            if (top < wa.Top) top = wa.Top;
+            if (right > wa.Right) right = wa.Right;
+            if (bottom > wa.Bottom) bottom = wa.Bottom;
+            if (right - left >= minW && bottom - top >= minH) SetBounds(left, top, right - left, bottom - top);
         }
 
         private void UpdateWindowRegion()
@@ -205,8 +292,9 @@ namespace GroupPanelApp
             try
             {
                 int d = S(44);
-                IntPtr rgn = CreateRoundRectRgn(0, 0, Width + 1, Height + 1, d, d);
+                IntPtr rgn = CreateRoundRectRgn(0, 0, Width, Height, d, d);
                 SetWindowRgn(Handle, rgn, true);
+                RedrawWindow(Handle, IntPtr.Zero, IntPtr.Zero, 0x0001 | 0x0400 | 0x0100);
             }
             catch { }
         }
@@ -214,6 +302,7 @@ namespace GroupPanelApp
         private void ApplyGlassToWindow(IntPtr hwnd)
         {
             if (hwnd == IntPtr.Zero) return;
+            try { int corner = 2; DwmSetWindowAttribute(hwnd, 33, ref corner, 4); } catch { } // DWMWCP_ROUND
             try
             {
                 ACCENT_POLICY p = new ACCENT_POLICY();
@@ -276,7 +365,7 @@ namespace GroupPanelApp
                 sf.LineAlignment = StringAlignment.Center;
                 sf.Trimming = StringTrimming.EllipsisCharacter;
                 System.Drawing.Text.TextRenderingHint prevHint = g.TextRenderingHint;
-                g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit;
+                g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit;
                 using (SolidBrush b = new SolidBrush(MulA(color, curDrawAlpha))) g.DrawString(text, font, b, (RectangleF)rect, sf);
                 g.TextRenderingHint = prevHint;
             }
@@ -287,14 +376,14 @@ namespace GroupPanelApp
         {
             int px = (int)Math.Round(pt * 4f / 3f * Program.DpiScale);
             if (px < 12) px = 12;
-            return new Font("Microsoft YaHei", px, FontStyle.Regular, GraphicsUnit.Pixel);
+            return new Font("Microsoft YaHei UI", px, FontStyle.Regular, GraphicsUnit.Pixel);
         }
 
         private Font F(float pt, FontStyle st)
         {
             int px = (int)Math.Round(pt * 4f / 3f * Program.DpiScale);
             if (px < 12) px = 12;
-            return new Font("Microsoft YaHei", px, st, GraphicsUnit.Pixel);
+            return new Font("Microsoft YaHei UI", px, st, GraphicsUnit.Pixel);
         }
 
         public void RefreshDpiScale()
@@ -351,7 +440,7 @@ namespace GroupPanelApp
 
                 DrawRipplesFor(g, r, gp);
 
-                Font f = F(8.5f, primary ? FontStyle.Bold : FontStyle.Regular);
+                Font f = F(9f, FontStyle.Bold);
                 DrawTextG(g, text, f, r, primary && !DarkGlass ? Color.FromArgb(255, 30, 64, 175) : ClrMainText, StringAlignment.Center);
                 f.Dispose();
             }
@@ -374,10 +463,11 @@ namespace GroupPanelApp
 
         private int TopBarHeight() { return S(50); }
         private int BottomBarHeight() { return S(46); }
+        private int CategoryBarHeight() { return group != null && GetAllCategoryNames(group).Count > 0 ? S(54) : 0; }
         private Rectangle ListViewportRect()
         {
             int top = TopBarHeight();
-            int bottom = ClientSize.Height - BottomBarHeight();
+            int bottom = ClientSize.Height - BottomBarHeight() - CategoryBarHeight();
             return new Rectangle(0, top, ClientSize.Width, Math.Max(0, bottom - top));
         }
 
@@ -390,12 +480,85 @@ namespace GroupPanelApp
             rBtnCat = new Rectangle(x - S(48), by, S(48), bh); x -= S(48) + S(5);
             rBtnUrl = new Rectangle(x - S(46), by, S(46), bh); x -= S(46) + S(5);
             rBtnAdd = new Rectangle(x - S(50), by, S(50), bh);
+            topDockRect = new Rectangle(rBtnAdd.Left - S(6), by - S(6), rBtnClose.Right - rBtnAdd.Left + S(12), bh + S(12));
 
             int fy = ClientSize.Height - BottomBarHeight() + S(9);
-            int fx = S(14);
-            rBtnManage = new Rectangle(fx, fy, S(86), S(28)); fx += S(86) + S(10);
-            rBtnRestore = new Rectangle(fx, fy, S(78), S(28)); fx += S(78) + S(10);
-            rBtnPin = new Rectangle(fx, fy, S(136), S(28));
+            int manageW = S(86), restoreW = S(78), pinW = S(136), actionGap = S(10);
+            int actionTotal = manageW + restoreW + pinW + actionGap * 2;
+            int actionAvailable = Math.Max(S(220), ClientSize.Width - S(24));
+            if (actionTotal > actionAvailable)
+            {
+                pinW = Math.Max(S(96), pinW - (actionTotal - actionAvailable));
+                actionTotal = manageW + restoreW + pinW + actionGap * 2;
+            }
+            int fx = Math.Max(S(12), (ClientSize.Width - actionTotal) / 2);
+            rBtnManage = new Rectangle(fx, fy, manageW, S(28)); fx += manageW + actionGap;
+            rBtnRestore = new Rectangle(fx, fy, restoreW, S(28)); fx += restoreW + actionGap;
+            rBtnPin = new Rectangle(fx, fy, pinW, S(28));
+            LayoutCategoryTabs();
+        }
+
+        private string CategoryText(string key)
+        {
+            return key == null ? "全部" : (key.Length == 0 ? "未分类" : key);
+        }
+
+        private void LayoutCategoryTabs()
+        {
+            categoryTabs.Clear();
+            categoryViewport = Rectangle.Empty;
+            categoryDockRect = Rectangle.Empty;
+            rCatPrev = rCatNext = Rectangle.Empty;
+            categoryOverflow = false;
+            int ch = CategoryBarHeight();
+            if (ch <= 0) { categoryScroll = 0; return; }
+
+            List<string> keys = new List<string>();
+            keys.Add(null);
+            bool hasUncat = false;
+            foreach (ItemDef it in group.items) if (it != null && (it.cat ?? "").Trim().Length == 0) { hasUncat = true; break; }
+            if (hasUncat || activeCategory != null && activeCategory.Length == 0) keys.Add("");
+            foreach (string cn in GetAllCategoryNames(group)) keys.Add(cn);
+
+            int gap = S(6);
+            List<int> widths = new List<int>();
+            int total = 0;
+            using (Font mf = F(8.5f, FontStyle.Bold))
+            {
+                foreach (string key in keys)
+                {
+                    string text = CategoryText(key);
+                    int tw = TextRenderer.MeasureText(text, mf).Width;
+                    int twd = Math.Max(S(58), Math.Min(S(132), tw + S(26)));
+                    widths.Add(twd);
+                    total += twd + (widths.Count > 1 ? gap : 0);
+                }
+            }
+            int tabY = ClientSize.Height - BottomBarHeight() - ch + S(7);
+            int tabH = S(28);
+            int fullAvailable = Math.Max(S(80), ClientSize.Width - S(48));
+            categoryOverflow = total > fullAvailable - S(20);
+            int available = Math.Max(S(30), fullAvailable - S(20) - (categoryOverflow ? S(52) : 0));
+            int maxScroll = Math.Max(0, total - available);
+            if (categoryScroll > maxScroll) categoryScroll = maxScroll;
+            if (categoryScroll < 0) categoryScroll = 0;
+
+            int dockWidth = categoryOverflow ? fullAvailable : Math.Min(fullAvailable, total + S(20));
+            int dockX = (ClientSize.Width - dockWidth) / 2;
+            int x = dockX + S(10) - categoryScroll;
+            for (int i = 0; i < keys.Count; i++)
+            {
+                categoryTabs.Add(new CategoryTabModel { Key = keys[i], Text = CategoryText(keys[i]), Rect = new Rectangle(x, tabY, widths[i], tabH) });
+                x += widths[i] + gap;
+            }
+            categoryDockRect = new Rectangle(dockX, tabY - S(6), dockWidth, tabH + S(12));
+            categoryViewport = new Rectangle(dockX + S(4), tabY - S(3), Math.Max(0, dockWidth - S(8) - (categoryOverflow ? S(52) : 0)), tabH + S(6));
+            if (categoryOverflow)
+            {
+                int ax = categoryDockRect.Right - S(10) - S(24);
+                rCatNext = new Rectangle(ax, tabY, S(24), tabH);
+                rCatPrev = new Rectangle(ax - S(26), tabY, S(24), tabH);
+            }
         }
 
         private void LayoutRowPositions()
@@ -483,6 +646,23 @@ namespace GroupPanelApp
             return true;
         }
 
+        private bool ItemInActiveCategory(ItemDef it)
+        {
+            if (it == null) return false;
+            if (activeCategory == null) return true; // 全部
+            string ic = (it.cat ?? "").Trim();
+            if (activeCategory.Length == 0) return ic.Length == 0; // 未分类
+            return string.Equals(ic, activeCategory, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private List<ItemDef> GetVisibleGroupItems()
+        {
+            List<ItemDef> list = new List<ItemDef>();
+            if (group == null) return list;
+            foreach (ItemDef it in group.items) if (ItemInActiveCategory(it)) list.Add(it);
+            return list;
+        }
+
         public void Rebuild()
         {
             List<RowModel> oldRowsSnapshot = new List<RowModel>(rows);
@@ -492,40 +672,24 @@ namespace GroupPanelApp
             if (group.collapsedCats == null) group.collapsedCats = new List<string>();
             foreach (ItemDef it in group.items) if (it != null && it.cat == null) it.cat = "";
 
+            List<string> catNames = GetAllCategoryNames(group);
+            if (catNames.Count == 0) activeCategory = null;
+            if (activeCategory != null && activeCategory.Length > 0)
+            {
+                bool valid = false;
+                foreach (string cn in catNames) if (string.Equals(cn, activeCategory, StringComparison.OrdinalIgnoreCase)) { valid = true; break; }
+                if (!valid) activeCategory = null;
+            }
+            List<ItemDef> visibleItems = GetVisibleGroupItems();
             int cardH = S(45);
             int secH = S(24);
-            List<string> catNames = GetAllCategoryNames(group);
 
-            if (catNames.Count == 0)
-            {
-                // 未启用二级分类：保持原有的清爽「分组内容」视图
-                rows.Add(new RowModel { kind = 0, text = "分组内容", height = secH });
-                if (group.items.Count == 0)
-                {
-                    rows.Add(new RowModel { kind = 4, text = "暂无快捷方式，点击右上角「+ 添加」或把快捷方式拖进来", height = S(46) });
-                }
-                foreach (ItemDef it in group.items)
-                {
-                    bool running = false;
-                    try { running = it.type != "url" && mgr.IsItemRunning(it); } catch { }
-                    rows.Add(new RowModel { kind = 1, item = it, running = running, text = it.name, height = cardH });
-                }
-            }
-            else
-            {
-                // 已启用二级分类：未分类（若有）在前，各二级分类按创建顺序排列，全部默认展开可点击标题折叠
-                AddCategoryRowItems(group.items, "", cardH);
-                foreach (string cn in catNames)
-                {
-                    AddCategoryRowItems(group.items, cn, cardH);
-                }
-            }
-
+            // 正在运行的程序优先放在内容区顶部，方便一眼看到并切回原窗口
             List<KeyValuePair<ItemDef, IntPtr>> runningWins = new List<KeyValuePair<ItemDef, IntPtr>>();
             HashSet<IntPtr> seenHwnd = new HashSet<IntPtr>();
             try
             {
-                foreach (ItemDef it in group.items)
+                foreach (ItemDef it in visibleItems)
                 {
                     if (it.type != "app") continue;
                     foreach (IntPtr h in mgr.FindItemWindows(it))
@@ -542,22 +706,27 @@ namespace GroupPanelApp
 
             if (runningWins.Count > 0)
             {
-                rows.Add(new RowModel { kind = 2, height = S(14) });
-                rows.Add(new RowModel { kind = 0, text = "正在运行（点击切回原窗口）", height = secH - S(2) });
+                rows.Add(new RowModel { kind = 0, text = "正在运行（点击切回原窗口）", height = secH });
                 foreach (KeyValuePair<ItemDef, IntPtr> kv in runningWins)
                 {
                     string wt = NativeHelper.GetTitle(kv.Value);
                     if (string.IsNullOrWhiteSpace(wt)) wt = kv.Key.name;
-                    rows.Add(new RowModel
-                    {
-                        kind = 3,
-                        item = kv.Key,
-                        hwnd = kv.Value,
-                        winTitle = wt,
-                        isIconic = Win32.IsIconic(kv.Value),
-                        height = S(44)
-                    });
+                    rows.Add(new RowModel { kind = 3, item = kv.Key, hwnd = kv.Value, winTitle = wt, isIconic = Win32.IsIconic(kv.Value), height = S(44) });
                 }
+                rows.Add(new RowModel { kind = 2, height = S(14) });
+            }
+
+            string sectionTitle = activeCategory == null ? "全部软件" : (activeCategory.Length == 0 ? "未分类" : activeCategory);
+            rows.Add(new RowModel { kind = 0, text = sectionTitle, height = secH });
+            if (visibleItems.Count == 0)
+            {
+                rows.Add(new RowModel { kind = 4, text = "此分类暂无软件，可右键底栏分类添加软件或网址", height = S(46) });
+            }
+            foreach (ItemDef it in visibleItems)
+            {
+                bool running = false;
+                try { running = it.type != "url" && mgr.IsItemRunning(it); } catch { }
+                rows.Add(new RowModel { kind = 1, item = it, running = running, text = it.name, height = cardH });
             }
 
             LayoutRowPositions();
@@ -571,13 +740,14 @@ namespace GroupPanelApp
 
         private int MeasureContentHeight()
         {
-            return TopBarHeight() + contentHeight + BottomBarHeight() + S(8);
+            return TopBarHeight() + contentHeight + BottomBarHeight() + CategoryBarHeight() + S(8);
         }
 
         // ---------- 展示入口（保持原公开接口签名） ----------
 
         public void ShowForGroup(GroupDef g, int anchorX)
         {
+            if (group == null || !string.Equals(group.name, g.name, StringComparison.OrdinalIgnoreCase)) { activeCategory = null; categoryScroll = 0; }
             group = g;
             ShownByHover = false;
             suppressActivation = false;
@@ -591,11 +761,12 @@ namespace GroupPanelApp
             int maxH = Math.Max(S(200), taskbarTop - S(24) - Screen.PrimaryScreen.WorkingArea.Top);
             int wantH = MeasureContentHeight();
             int minH = Math.Min(S(250), maxH);
-            int h = Math.Min(Math.Max(minH, wantH), maxH);
+            int h = customPanelSize.IsEmpty ? Math.Min(Math.Max(minH, wantH), maxH) : Math.Min(Math.Max(minH, customPanelSize.Height), maxH);
 
             Screen scr = Screen.FromPoint(new Point(anchorX > 0 ? anchorX : Screen.PrimaryScreen.Bounds.Width / 2, taskbarTop - 10));
             Rectangle b = scr.Bounds;
-            int dw = S(400); // 固定设计外宽，避免动画缩放后的当前 Width 污染下次弹出尺寸
+            int dw = customPanelSize.IsEmpty ? S(400) : customPanelSize.Width; // 使用用户上次拉伸的外宽；未自定义时用默认宽度
+            dw = Math.Min(dw, b.Width - 16);
             int x = anchorX > 0 ? (anchorX - dw / 2) : (b.Left + (b.Width - dw) / 2);
             x = Math.Max(b.Left + 8, Math.Min(x, b.Right - dw - 8));
             int y = taskbarTop - h - S(8);
@@ -607,6 +778,7 @@ namespace GroupPanelApp
         {
             bool wasVisible = Visible && !hideAnimActive && string.Equals(CurrentGroupName, g.name, StringComparison.OrdinalIgnoreCase);
             if (wasVisible && fromHover) { CurrentButtonRect = btnRect; ShownByHover = true; return; }
+            if (group == null || !string.Equals(group.name, g.name, StringComparison.OrdinalIgnoreCase)) { activeCategory = null; categoryScroll = 0; }
             group = g;
             ShownByHover = fromHover;
             suppressActivation = fromHover;
@@ -621,12 +793,13 @@ namespace GroupPanelApp
 
             int maxH = Math.Max(S(200), taskbarTop - S(24) - Screen.PrimaryScreen.WorkingArea.Top);
             int minH = Math.Min(S(250), maxH);
-            int h = Math.Min(Math.Max(minH, MeasureContentHeight()), maxH);
+            int h = customPanelSize.IsEmpty ? Math.Min(Math.Max(minH, MeasureContentHeight()), maxH) : Math.Min(Math.Max(minH, customPanelSize.Height), maxH);
 
             Screen scr = Screen.FromRectangle(btnRect);
             Rectangle b = scr.Bounds;
             int centerX = btnRect.Width > 0 ? (btnRect.Left + btnRect.Width / 2) : (b.Left + b.Width / 2);
-            int dw = S(400); // 固定设计外宽，避免收起动画缩小后的当前 Width 污染目标尺寸
+            int dw = customPanelSize.IsEmpty ? S(400) : customPanelSize.Width; // 使用用户上次拉伸的外宽
+            dw = Math.Min(dw, b.Width - 16);
             int x = wasVisible ? (Left + (Width - dw) / 2) : (centerX - dw / 2);
             x = Math.Max(b.Left + 8, Math.Min(x, b.Right - dw - 8));
             int y = taskbarTop - h - S(10);
@@ -641,14 +814,24 @@ namespace GroupPanelApp
             if (!Visible) return false;
             Rectangle clientScr = new Rectangle(PointToScreen(Point.Empty), ClientSize);
             if (!clientScr.Contains(screenPt)) return false;
-            DoWheel(delta);
+            Point clientPt = PointToClient(screenPt);
+            if (CategoryBarHeight() > 0 && new Rectangle(0, ClientSize.Height - BottomBarHeight() - CategoryBarHeight(), ClientSize.Width, CategoryBarHeight()).Contains(clientPt)) DoCategoryWheel(delta);
+            else DoWheel(delta);
             return true;
         }
 
         protected override void OnMouseWheel(MouseEventArgs e)
         {
             base.OnMouseWheel(e);
-            DoWheel(e.Delta);
+            if (CategoryBarHeight() > 0 && new Rectangle(0, ClientSize.Height - BottomBarHeight() - CategoryBarHeight(), ClientSize.Width, CategoryBarHeight()).Contains(e.Location)) DoCategoryWheel(e.Delta);
+            else DoWheel(e.Delta);
+        }
+
+        private void DoCategoryWheel(int delta)
+        {
+            categoryScroll += delta < 0 ? S(72) : -S(72);
+            ComputeFixedButtons();
+            Invalidate();
         }
 
         private void DoWheel(int delta)
@@ -681,6 +864,12 @@ namespace GroupPanelApp
             if (rBtnManage.Contains(pt)) return "btn:manage";
             if (rBtnRestore.Contains(pt)) return "btn:restore";
             if (rBtnPin.Contains(pt)) return "btn:pin";
+            if (rCatPrev.Contains(pt)) return "catnav:prev";
+            if (rCatNext.Contains(pt)) return "catnav:next";
+            if (categoryViewport.Contains(pt))
+            {
+                for (int i = 0; i < categoryTabs.Count; i++) if (categoryTabs[i].Rect.Contains(pt)) return "catbar:" + i.ToString();
+            }
 
             Rectangle vp = ListViewportRect();
             if (vp.Contains(pt))
@@ -722,13 +911,26 @@ namespace GroupPanelApp
                 if (k.StartsWith("edit:") || k.StartsWith("catedit:")) { moreKey = ak; return ""; }
                 return ak;
             }
-            if (k.StartsWith("btn:")) return k;
+            if (k.StartsWith("btn:") || k.StartsWith("catbar:") || k.StartsWith("catnav:")) return k;
             return "";
         }
 
         protected override void OnMouseMove(MouseEventArgs e)
         {
             base.OnMouseMove(e);
+            if (panelResizing)
+            {
+                Cursor = CursorForResizeEdges(resizeEdges);
+                UpdatePanelResize();
+                return;
+            }
+            int edge = GetResizeEdges(e.Location);
+            if (edge != 0)
+            {
+                Cursor = CursorForResizeEdges(edge);
+                hoverKey = ""; hoverVisualKey = ""; hoverMoreVisualKey = "";
+                return;
+            }
             string k = HitTest(e.Location);
             string mk;
             string vk = VisualKeyForHit(k, out mk);
@@ -742,13 +944,14 @@ namespace GroupPanelApp
             if (changed) Invalidate();
             EnsureAnimTimer();
             if (k == "header") Cursor = Cursors.SizeAll;
-            else if (k.StartsWith("btn:") || k.StartsWith("edit:") || k.StartsWith("row:") || k.StartsWith("cat:") || k.StartsWith("catedit:")) Cursor = Cursors.Hand;
+            else if (k.StartsWith("btn:") || k.StartsWith("edit:") || k.StartsWith("row:") || k.StartsWith("cat:") || k.StartsWith("catedit:") || k.StartsWith("catbar:") || k.StartsWith("catnav:")) Cursor = Cursors.Hand;
             else Cursor = Cursors.Default;
         }
 
         protected override void OnMouseLeave(EventArgs e)
         {
             base.OnMouseLeave(e);
+            if (panelResizing) return;
             hoverKey = ""; hoverVisualKey = ""; hoverMoreVisualKey = "";
             pressedKey = ""; mouseInForm = false;
             EnsureAnimTimer();
@@ -760,6 +963,17 @@ namespace GroupPanelApp
             base.OnMouseDown(e);
             if (showAnimActive) FinishShowImmediately();
             if (hideAnimActive) return;
+            int edge = GetResizeEdges(e.Location);
+            if (e.Button == MouseButtons.Left && edge != 0)
+            {
+                panelResizing = true;
+                resizeEdges = edge;
+                resizeStartMouse = Cursor.Position;
+                resizeStartBounds = Bounds;
+                Capture = true;
+                Cursor = CursorForResizeEdges(edge);
+                return;
+            }
             string k = HitTest(e.Location);
 
             if (e.Button == MouseButtons.Left)
@@ -797,6 +1011,12 @@ namespace GroupPanelApp
                         ShowItemMenu(rows[idx].item, PointToScreen(e.Location));
                     }
                 }
+                else if (k.StartsWith("catbar:"))
+                {
+                    int idx; if (!int.TryParse(k.Substring(7), out idx) || idx < 0 || idx >= categoryTabs.Count) return;
+                    string catKey = categoryTabs[idx].Key;
+                    if (catKey != null) ShowCategoryMenu(catKey, PointToScreen(e.Location));
+                }
                 else if (k.StartsWith("cat:") || k.StartsWith("catedit:"))
                 {
                     int idx; if (!int.TryParse(k.Split(':')[1], out idx)) return;
@@ -809,6 +1029,15 @@ namespace GroupPanelApp
         protected override void OnMouseUp(MouseEventArgs e)
         {
             base.OnMouseUp(e);
+            if (panelResizing)
+            {
+                panelResizing = false;
+                resizeEdges = 0;
+                SavePanelSize();
+                ComputeFixedButtons();
+                Invalidate(true);
+                return;
+            }
             pressedKey = "";
             pressedVisualKey = "";
             hoverKey = HitTest(e.Location);
@@ -839,6 +1068,21 @@ namespace GroupPanelApp
                 }
                 if (k == "btn:restore") { mgr.RestoreAllHidden(); Rebuild(); return; }
                 if (k == "btn:pin") { ShowPinGuide(); return; }
+                if (k == "catnav:prev" || k == "catnav:next")
+                {
+                    categoryScroll += k == "catnav:next" ? S(160) : -S(160);
+                    ComputeFixedButtons();
+                    Invalidate();
+                    return;
+                }
+                if (k.StartsWith("catbar:"))
+                {
+                    int idx; if (!int.TryParse(k.Substring(7), out idx) || idx < 0 || idx >= categoryTabs.Count) return;
+                    activeCategory = categoryTabs[idx].Key;
+                    scrollOffset = 0; targetScroll = 0; scrollPosF = 0;
+                    Rebuild();
+                    return;
+                }
 
                 if (k.StartsWith("edit:"))
                 {
@@ -903,7 +1147,7 @@ namespace GroupPanelApp
             g.SmoothingMode = SmoothingMode.AntiAlias;
             g.InterpolationMode = InterpolationMode.HighQualityBicubic;
             g.PixelOffsetMode = PixelOffsetMode.Half;
-            g.TextRenderingHint = TextRenderingHint.AntiAliasGridFit; // 灰阶抗锯齿+像素网格拟合：笔画横平竖直更锐利，同时保留 alpha 不产生透明洞
+            g.TextRenderingHint = TextRenderingHint.ClearTypeGridFit; // ClearType 子像素渲染 + 网格拟合，提升玻璃界面小字号清晰度
 
             g.CompositingMode = CompositingMode.SourceCopy;
             g.Clear(Color.FromArgb(0, 0, 0, 0));
@@ -939,16 +1183,15 @@ namespace GroupPanelApp
             using (SolidBrush bb = new SolidBrush(MulA(badgeColor, contentAlpha))) g.FillPath(bb, bgp);
 
             string gname = group != null ? group.name : "分组";
-            int lblRight = rBtnAdd.Left - S(8);
+            int lblRight = topDockRect.Left - S(8);
             using (Font gtitleF = F(11f, FontStyle.Bold)) DrawTextG(g, gname, gtitleF, new Rectangle(grpBadge.Right + S(8), 0, Math.Max(40, lblRight - grpBadge.Right - S(8)), TopBarHeight()), ClrMainText, StringAlignment.Near);
 
-            DrawCapsule(g, rBtnAdd, "+ 添加", false);
-            DrawCapsule(g, rBtnUrl, "+ 网址", false);
-            DrawCapsule(g, rBtnCat, "+ 分类", false);
-            DrawCapsule(g, rBtnMore, "设置", false);
-            DrawCapsule(g, rBtnClose, "×", false);
-
-            using (Pen lp = new Pen(MulA(ClrLine, contentAlpha), 1f)) g.DrawLine(lp, S(14), TopBarHeight(), w - S(14), TopBarHeight());
+            DrawFloatingDock(g, topDockRect);
+            DrawDockItem(g, rBtnAdd, "+ 添加", "btn:add", false);
+            DrawDockItem(g, rBtnUrl, "+ 网址", "btn:url", false);
+            DrawDockItem(g, rBtnCat, "+ 分类", "btn:cat", false);
+            DrawDockItem(g, rBtnMore, "设置", "btn:more", false);
+            DrawDockItem(g, rBtnClose, "×", "btn:close", false);
 
             // ===== 列表卡片（裁剪到列表视口内，带平滑滚动） =====
             Rectangle vp = ListViewportRect();
@@ -1047,13 +1290,84 @@ namespace GroupPanelApp
                     g.FillPath(tb, tgp);
             }
 
-            // ===== 底部固定操作栏 =====
-            int by = h - BottomBarHeight();
-            using (Pen lp = new Pen(MulA(ClrLine, contentAlpha), 1f)) g.DrawLine(lp, S(14), by, w - S(14), by);
+            // ===== 二级分类底栏 =====
+            DrawBottomCategoryBar(g);
+
+            // ===== 底部固定操作栏（居中，与悬浮 Dock 保持同一视觉轴线） =====
             DrawCapsule(g, rBtnManage, "管理分组", false);
             DrawCapsule(g, rBtnRestore, "恢复图标", false);
             DrawCapsule(g, rBtnPin, "如何固定到任务栏", false);
             curDrawAlpha = 1f;
+        }
+
+        private void DrawBottomCategoryBar(Graphics g)
+        {
+            int ch = CategoryBarHeight();
+            if (ch <= 0 || categoryDockRect.IsEmpty) return;
+            curDrawAlpha = contentAlpha;
+
+            DrawFloatingDock(g, categoryDockRect);
+
+            GraphicsState saved = g.Save();
+            if (!categoryViewport.IsEmpty) g.SetClip(categoryViewport);
+            for (int i = 0; i < categoryTabs.Count; i++)
+            {
+                CategoryTabModel tab = categoryTabs[i];
+                bool active = tab.Key == null ? activeCategory == null : string.Equals(tab.Key, activeCategory ?? "", StringComparison.OrdinalIgnoreCase);
+                DrawDockItem(g, tab.Rect, tab.Text, "catbar:" + i.ToString(), active);
+            }
+            g.Restore(saved);
+            if (categoryOverflow)
+            {
+                DrawDockItem(g, rCatPrev, "‹", "catnav:prev", false);
+                DrawDockItem(g, rCatNext, "›", "catnav:next", false);
+            }
+            curDrawAlpha = contentAlpha;
+        }
+
+        private void DrawFloatingDock(Graphics g, Rectangle dockRect)
+        {
+            if (dockRect.IsEmpty) return;
+            // 上下工具条共用：缩宽圆角玻璃底板与柔和投影
+            for (int i = 3; i >= 1; i--)
+            {
+                Rectangle sr = new Rectangle(dockRect.X, dockRect.Y + S(i), dockRect.Width, dockRect.Height);
+                using (GraphicsPath sp = RoundRect(sr, sr.Height / 2))
+                using (SolidBrush sb = new SolidBrush(MulA(Color.FromArgb(DarkGlass ? 18 : 9, 0, 0, 0), contentAlpha))) g.FillPath(sb, sp);
+            }
+            using (GraphicsPath dp = RoundRect(dockRect, dockRect.Height / 2))
+            {
+                Color dockFill = DarkGlass ? Color.FromArgb(142, 24, 31, 43) : Color.FromArgb(158, 255, 255, 255);
+                using (SolidBrush db = new SolidBrush(MulA(dockFill, contentAlpha))) g.FillPath(db, dp);
+                Color dockBorder = DarkGlass ? Color.FromArgb(78, 255, 255, 255) : Color.FromArgb(175, 255, 255, 255);
+                using (Pen pen = new Pen(MulA(dockBorder, contentAlpha), 1f)) g.DrawPath(pen, dp);
+            }
+        }
+
+        private void DrawDockItem(Graphics g, Rectangle r, string text, string visualKey, bool active)
+        {
+            if (r.Width <= 0 || r.Height <= 0) return;
+            float hv = GetHover(visualKey);
+            bool pressed = pressedVisualKey == visualKey;
+            using (GraphicsPath gp = RoundRect(r, r.Height / 2))
+            {
+                Color fill;
+                if (active)
+                    fill = DarkGlass ? Color.FromArgb(180, 83, 122, 176) : Color.FromArgb(235, 255, 255, 255);
+                else if (pressed)
+                    fill = DarkGlass ? Color.FromArgb(100, 255, 255, 255) : Color.FromArgb(165, 210, 222, 235);
+                else
+                    fill = DarkGlass ? Color.FromArgb((int)(42 + 55 * hv), 255, 255, 255) : Color.FromArgb((int)(90 + 85 * hv), 255, 255, 255);
+                using (SolidBrush b = new SolidBrush(MulA(fill, curDrawAlpha))) g.FillPath(b, gp);
+                Color border = active
+                    ? (DarkGlass ? Color.FromArgb(125, 255, 255, 255) : Color.FromArgb(225, 255, 255, 255))
+                    : (DarkGlass ? Color.FromArgb(65, 255, 255, 255) : Color.FromArgb(120, 255, 255, 255));
+                using (Pen p = new Pen(MulA(border, curDrawAlpha), 1f)) g.DrawPath(p, gp);
+                DrawRipplesFor(g, r, gp);
+            }
+            // 9pt 粗体 + 整数像素字号，在玻璃背景上保持清楚、统一的按钮文字
+            using (Font f = F(9f, FontStyle.Bold))
+                DrawTextG(g, text, f, r, active && !DarkGlass ? Color.FromArgb(255, 30, 64, 175) : ClrMainText, StringAlignment.Center);
         }
 
         private static readonly Color[] CatPalette = new Color[]
@@ -1969,8 +2283,7 @@ namespace GroupPanelApp
             m.Items.Add("添加软件到此分类…", null, delegate { AddFilesToCategory(catName); });
             m.Items.Add("添加网址到此分类…", null, delegate { AddUrlToCategory(catName); });
 
-            bool collapsed = IsCatCollapsed(catName);
-            m.Items.Add(collapsed ? "展开此分类" : "折叠此分类", null, delegate { ToggleCategoryCollapsed(catName); });
+            m.Items.Add("在底栏选中此分类", null, delegate { activeCategory = catName ?? ""; scrollOffset = 0; targetScroll = 0; Rebuild(); });
 
             if (!string.IsNullOrEmpty(catName))
             {
