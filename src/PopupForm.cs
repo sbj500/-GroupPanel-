@@ -2068,7 +2068,16 @@ namespace GroupPanelApp
             m.Items.Add(moveMenu);
             m.Items.Add("编辑名称 / 路径…", null, delegate { EditItem(it); });
             m.Items.Add("更换快捷方式来源…", null, delegate { ReplaceShortcut(it); });
-            m.Items.Add("从分组移除", null, delegate { if (group != null) group.items.Remove(it); mgr.Save(); Rebuild(); });
+            m.Items.Add("从分组移除", null, delegate
+            {
+                if (group != null)
+                {
+                    TabShellManager.ReleaseItem(mgr, group, it);
+                    group.items.Remove(it);
+                }
+                mgr.Save();
+                Rebuild();
+            });
             WrapMenu(m);
             ShowMenuSafe(m, screenPos);
         }
@@ -2207,6 +2216,7 @@ namespace GroupPanelApp
             if (group == null) return;
             if (MessageBox.Show("确定删除分组「" + group.name + "」吗？（只删分组配置，不删除软件本身）", "删除分组", MessageBoxButtons.YesNo, MessageBoxIcon.Question) != DialogResult.Yes) return;
             GroupDef cur = group;
+            foreach (ItemDef it in new List<ItemDef>(cur.items)) TabShellManager.ReleaseItem(mgr, cur, it);
             mgr.Groups.Remove(cur);
             if (mgr.Groups.Count == 0) mgr.Groups.Add(new GroupDef { name = "默认分组", color = "#3B82F6" });
             mgr.Save();

@@ -222,6 +222,32 @@ namespace GroupPanelApp
             return f;
         }
 
+        // 从分组删除条目前调用：解除标签托管、恢复任务栏图标，并清理额外的进程追踪，避免删除后仍被守护逻辑隐藏
+        public static void ReleaseItem(GroupManager mgr, GroupDef group, ItemDef it)
+        {
+            if (mgr == null || it == null) return;
+            try
+            {
+                List<IntPtr> wins = mgr.FindItemWindows(it);
+                foreach (IntPtr h in wins)
+                {
+                    try { uint pid; ShellWin32.GetWindowThreadProcessId(h, out pid); mgr.ExtraTrackedPids.Remove((int)pid); } catch { }
+                }
+            }
+            catch { }
+            // 先清掉旧版隐藏记录，再解除标签；顺序不能反，否则旧记录可能把 TOOLWINDOW 重新写回去
+            try { mgr.RestoreAllHidden(); } catch { }
+            try
+            {
+                TabShellForm f;
+                if (group != null && barsByGroup.TryGetValue(group.name, out f) && f != null && !f.IsDisposed)
+                {
+                    f.ReleaseItemToStandalone(it);
+                }
+            }
+            catch { }
+        }
+
         // 持久化「独立窗口名单」（程序目录 standalone_items.txt）：名单内的项独立打开不合并；其余所有分组项一律自动合并适配！
         private static string StandaloneFile { get { return Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "standalone_items.txt"); } }
         private static List<string> standaloneCache = null;
@@ -1131,6 +1157,26 @@ namespace GroupPanelApp
             ActivateTab(tabs.Count - 1);
         }
 
+        // 从分组移除条目时，释放该条目的全部运行窗口；未运行的静态标签也一并删除
+        public void ReleaseItemToStandalone(ItemDef it)
+        {
+            if (it == null) return;
+            List<IntPtr> wins = new List<IntPtr>();
+            CollectAliveWindowsForItem(it, wins);
+            foreach (IntPtr h in wins) DetachHwndToStandalone(h);
+            for (int i = tabs.Count - 1; i >= 0; i--)
+            {
+                ShellTabItem t = tabs[i];
+                bool match = ReferenceEquals(t.RefItem, it);
+                if (!match && t.RefItem != null && string.Equals(t.RefItem.name, it.name, StringComparison.OrdinalIgnoreCase)) match = true;
+                if (!match && string.Equals(t.Title, it.name, StringComparison.OrdinalIgnoreCase)) match = true;
+                if (match && !t.IsWindowAlive) tabs.RemoveAt(i);
+            }
+            if (activeIndex >= tabs.Count) activeIndex = tabs.Count - 1;
+            ComputeTabRects();
+            Invalidate();
+        }
+
         // 解除某窗口的标签托管并让它独立显示到桌面（从右键「以普通独立窗口打开」调用）
         public void DetachHwndToStandalone(IntPtr hwnd)
         {
@@ -1152,6 +1198,7 @@ namespace GroupPanelApp
                     int tx = (rr0.L < -10000) ? (Screen.PrimaryScreen.WorkingArea.Left + Program.S(120)) : rr0.L;
                     int ty = (rr0.L < -10000) ? (Screen.PrimaryScreen.WorkingArea.Top + Program.S(60)) : rr0.T;
                     TabShellManager.RestoreAppWindowStyle(hwnd);
+                    try { uint pid; ShellWin32.GetWindowThreadProcessId(hwnd, out pid); mgr.ExtraTrackedPids.Remove((int)pid); } catch { }
                     ShellWin32.SafeMove(hwnd, tx, ty, ShellWin32.SWP_NOZORDER | ShellWin32.SWP_NOACTIVATE | ShellWin32.SWP_SHOWWINDOW);
                     ShellWin32.ShowWindow(hwnd, ShellWin32.SW_SHOW);
                     if (ShellWin32.IsIconic(hwnd)) ShellWin32.ShowWindow(hwnd, ShellWin32.SW_RESTORE);
