@@ -30,6 +30,7 @@
 <p align="center">
   <img src="docs/images/taskbar-hover.png" width="350" alt="任务栏固定与悬停弹出位置示意" />
 </p>
+
 ---
 
 ## ✨ 核心特性
