@@ -1,0 +1,29 @@
+# ---------- 编译产物（不上传二进制，发布成品请走 GitHub Releases） ----------
+bin/
+obj/
+.vs/
+*.user
+*.suo
+*.pdb
+*.exe
+*.dll
+分组入口/
+
+# ---------- 个人运行时配置（含本机软件路径等隐私，严禁提交！） ----------
+groups.json
+settings.json
+pos.txt
+glass.cfg
+hover.cfg
+run.log
+*.log
+异常日志.txt
+
+# ---------- 临时与系统文件 ----------
+old_ps_backup/
+*_prev_*.exe
+*.bak
+*.tmp
+Thumbs.db
+Desktop.ini
+.DS_Store

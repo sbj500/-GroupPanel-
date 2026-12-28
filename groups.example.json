@@ -1,0 +1,21 @@
+[
+  {
+    "name": "社交",
+    "color": "#3B82F6",
+    "cats": [ "即时通讯", "技术社区" ],
+    "collapsedCats": [],
+    "items": [
+      { "name": "微信", "type": "app", "path": "", "args": "", "url": "", "icon": "", "trackExe": "Weixin", "track": true, "cat": "即时通讯" },
+      { "name": "QQ", "type": "app", "path": "", "args": "", "url": "", "icon": "", "trackExe": "QQ", "track": true, "cat": "即时通讯" },
+      { "name": "飞书", "type": "app", "path": "", "args": "", "url": "", "icon": "", "trackExe": "Feishu", "track": true, "cat": "即时通讯" },
+      { "name": "LINUX DO", "type": "url", "path": "", "args": "", "url": "https://linux.do/", "icon": "", "trackExe": "", "track": false, "cat": "技术社区" }
+    ]
+  },
+  {
+    "name": "论坛",
+    "color": "#F59E0B",
+    "cats": [],
+    "collapsedCats": [],
+    "items": []
+  }
+]
