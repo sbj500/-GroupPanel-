@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -16,6 +16,7 @@ namespace GroupPanelApp
     internal sealed class GpAnimClock
     {
         public const int WM_TICK = 0x8000 + 0x321; // WM_APP 自定义消息
+        public const int WM_FOLLOW_TICK = 0x8000 + 0x322; // 窗口跟随专用节拍消息（与动画消息分开，互不干扰）
         private delegate void TimerProc(uint uTimerID, uint uMsg, IntPtr dwUser, IntPtr dw1, IntPtr dw2);
         [DllImport("winmm.dll")] private static extern uint timeSetEvent(uint uDelay, uint uResolution, TimerProc lpTimeProc, IntPtr dwUser, uint fuEvent);
         [DllImport("winmm.dll")] private static extern uint timeKillEvent(uint uTimerID);
@@ -26,8 +27,12 @@ namespace GroupPanelApp
         private IntPtr hwnd = IntPtr.Zero;
         private int tickPending = 0; // 合并积压：上一帧还没处理完时不再投递新帧，避免消息队列堆积导致动画越播越慢/拖尾
         private System.Windows.Forms.Timer fallback;
+        private readonly int msgId;
         public event EventHandler Tick;
         public bool Running { get { return tid != 0 || (fallback != null && fallback.Enabled); } }
+
+        public GpAnimClock() : this(WM_TICK) { }
+        public GpAnimClock(int customMsgId) { msgId = customMsgId; }
 
         public void Start(Control target, int intervalMs)
         {
@@ -50,7 +55,7 @@ namespace GroupPanelApp
             if (hwnd == IntPtr.Zero) return;
             // 只有队列里没有待处理的帧时才投递下一帧：UI 线程偶发卡一下时丢弃积压帧，动画按真实时间准时结束
             if (System.Threading.Interlocked.Exchange(ref tickPending, 1) != 0) return;
-            if (!PostMessage(hwnd, WM_TICK, IntPtr.Zero, IntPtr.Zero)) tickPending = 0;
+            if (!PostMessage(hwnd, (uint)msgId, IntPtr.Zero, IntPtr.Zero)) tickPending = 0;
         }
 
         public void Dispatch()
@@ -165,6 +170,8 @@ namespace GroupPanelApp
         [DllImport("user32.dll")] public static extern IntPtr SetWinEventHook(uint eventMin, uint eventMax, IntPtr hmodWinEventProc, WinEventProc lpfnWinEventProc, uint idProcess, uint idThread, uint dwFlags);
         [DllImport("user32.dll")] public static extern bool UnhookWinEvent(IntPtr hWinEventHook);
         public const uint EVENT_OBJECT_LOCATIONCHANGE = 0x800B;
+        public const uint EVENT_SYSTEM_MINIMIZESTART = 0x0016;
+        public const uint EVENT_SYSTEM_MINIMIZEEND = 0x0017;
         public const uint WINEVENT_OUTOFCONTEXT = 0x0000;
         public const uint WINEVENT_SKIPOWNPROCESS = 0x0002;
     }
@@ -564,13 +571,30 @@ namespace GroupPanelApp
         // 全局 WinEvent 钩子：任一被托管软件窗口移动/缩放，立即通知对应标签栏实时跟随
         private static IntPtr locHook = IntPtr.Zero;
         private static ShellWin32.WinEventProc locHookProc = null;
+        private static IntPtr minHook = IntPtr.Zero;
+        private static ShellWin32.WinEventProc minHookProc = null;
 
         public static void EnsureLocationHook()
         {
-            if (locHook != IntPtr.Zero) return;
-            locHookProc = new ShellWin32.WinEventProc(OnLocationChanged);
-            locHook = ShellWin32.SetWinEventHook(ShellWin32.EVENT_OBJECT_LOCATIONCHANGE, ShellWin32.EVENT_OBJECT_LOCATIONCHANGE,
-                IntPtr.Zero, locHookProc, 0, 0, ShellWin32.WINEVENT_OUTOFCONTEXT | ShellWin32.WINEVENT_SKIPOWNPROCESS);
+            if (locHook == IntPtr.Zero)
+            {
+                locHookProc = new ShellWin32.WinEventProc(OnLocationChanged);
+                locHook = ShellWin32.SetWinEventHook(ShellWin32.EVENT_OBJECT_LOCATIONCHANGE, ShellWin32.EVENT_OBJECT_LOCATIONCHANGE,
+                    IntPtr.Zero, locHookProc, 0, 0, ShellWin32.WINEVENT_OUTOFCONTEXT | ShellWin32.WINEVENT_SKIPOWNPROCESS);
+            }
+            if (minHook == IntPtr.Zero)
+            {
+                minHookProc = new ShellWin32.WinEventProc(OnMinimizeChanged);
+                minHook = ShellWin32.SetWinEventHook(ShellWin32.EVENT_SYSTEM_MINIMIZESTART, ShellWin32.EVENT_SYSTEM_MINIMIZEEND,
+                    IntPtr.Zero, minHookProc, 0, 0, ShellWin32.WINEVENT_OUTOFCONTEXT | ShellWin32.WINEVENT_SKIPOWNPROCESS);
+            }
+        }
+
+        // 最小化/还原事件：不再依赖 300ms 轮询，立即收起或贴回标签栏
+        private static void OnMinimizeChanged(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
+        {
+            if (hwnd == IntPtr.Zero) return;
+            OnLocationChanged(IntPtr.Zero, ShellWin32.EVENT_OBJECT_LOCATIONCHANGE, hwnd, 0, 0, thread, time);
         }
 
         private static void OnLocationChanged(IntPtr hook, uint evt, IntPtr hwnd, int idObject, int idChild, uint thread, uint time)
@@ -1372,7 +1396,12 @@ namespace GroupPanelApp
         {
             if (m.Msg == GpAnimClock.WM_TICK)
             {
-                try { if (vAnimFrameClock != null) vAnimFrameClock.Dispatch(); } catch { }
+                try { if (vAnimFrameClock != null && vAnimFrameClock.Running) vAnimFrameClock.Dispatch(); } catch { }
+                return;
+            }
+            if (m.Msg == GpAnimClock.WM_FOLLOW_TICK)
+            {
+                try { if (followFrameClock != null && followFrameClock.Running) followFrameClock.Dispatch(); } catch { }
                 return;
             }
             if (m.Msg == ShellWin32.WM_MOUSEACTIVATE)
@@ -1995,41 +2024,120 @@ namespace GroupPanelApp
             return new Rectangle(vb.Left, top, vb.Width, BarH);
         }
 
-        // WinEvent 实时回调：用户拖动/缩放激活软件窗口时，标签栏立刻跟随（不再等定时器轮询，不分离不掉帧）
+        // WinEvent 实时回调：用户拖动/缩放/最小化/还原激活软件窗口时，标签栏立刻跟随（不再等定时器轮询，不分离不掉帧）
         public int followPending = 0;
         public DateTime lastFollowEvent = DateTime.MinValue;
+        private bool hiddenByMinimize = false;          // 标签栏是否因当前软件最小化而自动收起
+        private GpAnimClock followFrameClock;           // 窗口跟随专用 10ms 节拍器（实时缩放时 100fps 持续校准）
+
+        private void EnsureFollowClock()
+        {
+            if (followFrameClock == null)
+            {
+                followFrameClock = new GpAnimClock(GpAnimClock.WM_FOLLOW_TICK);
+                followFrameClock.Tick += delegate { FollowFrameTick(); };
+            }
+            if (!followFrameClock.Running) followFrameClock.Start(this, 10);
+        }
+
+        private void StopFollowClock()
+        {
+            try { if (followFrameClock != null && followFrameClock.Running) followFrameClock.Stop(); } catch { }
+        }
+
+        private void FollowFrameTick()
+        {
+            if (this.IsDisposed) { StopFollowClock(); return; }
+            double idle = (DateTime.Now - lastFollowEvent).TotalMilliseconds;
+            if (idle > 180 && !(hiddenByMinimize && idle < 600)) { StopFollowClock(); return; }
+            if (draggingBar || draggingTab) return;
+            if (activeIndex < 0 || activeIndex >= tabs.Count) { StopFollowClock(); return; }
+            ShellTabItem cur = tabs[activeIndex];
+            if (!cur.IsWindowAlive || !cur.Managed) { StopFollowClock(); return; }
+
+            if (ShellWin32.IsIconic(cur.Hwnd))
+            {
+                if (this.Visible) { hiddenByMinimize = true; this.Hide(); StopFollowClock(); }
+                return;
+            }
+            if (hiddenByMinimize)
+            {
+                if (!this.Visible) { hiddenByMinimize = false; this.Show(); }
+                else hiddenByMinimize = false;
+            }
+            if (!this.Visible) { StopFollowClock(); return; }
+            SyncBarToActiveWindow(cur, false);
+        }
+
         public void OnManagedWindowMoved(IntPtr hwnd)
         {
             lastFollowEvent = DateTime.Now;
-            if (this.IsDisposed || !this.Visible || draggingBar || draggingTab) return;
+            if (this.IsDisposed || draggingBar || draggingTab) return;
             if (activeIndex < 0 || activeIndex >= tabs.Count) return;
             ShellTabItem cur = tabs[activeIndex];
             if (cur.Hwnd != hwnd || !cur.IsWindowAlive || !cur.Managed) return;
-            if (ShellWin32.IsIconic(hwnd)) return;
 
+            // 最小化：立即收起标签栏（不等 300ms 轮询）
+            if (ShellWin32.IsIconic(hwnd))
+            {
+                if (this.Visible)
+                {
+                    hiddenByMinimize = true;
+                    this.Hide();
+                }
+                StopFollowClock();
+                return;
+            }
+            // 从最小化还原：立即把标签栏贴回窗口
+            if (hiddenByMinimize)
+            {
+                hiddenByMinimize = false;
+                if (!this.Visible) this.Show();
+            }
+            else if (!this.Visible) return;
+
+            if (!SyncBarToActiveWindow(cur, true)) return;
+            EnsureFollowClock();
+        }
+
+        // 把标签栏同步到当前激活软件窗口（拖动/缩放中由 WinEvent + 10ms 节拍器连续调用）
+        private bool SyncBarToActiveWindow(ShellTabItem cur, bool allowSaveContainer)
+        {
+            if (cur == null || !cur.IsWindowAlive || !cur.Managed) return false;
             ShellWin32.RECT r;
-            ShellWin32.GetWindowRect(hwnd, out r);
+            ShellWin32.GetWindowRect(cur.Hwnd, out r);
             int nw = r.R - r.L, nh = r.B - r.T;
-            if (nw < 400 || nh < 200 || r.L < -10000) return;
+            if (nw < 400 || nh < 200 || r.L < -10000 || ShellWin32.IsIconic(cur.Hwnd)) return false;
 
             // 采纳用户当前的窗口矩形为新容器（切换标签时其他软件对齐到这个尺寸）
             Rectangle uWinR, uBarR;
             GetUnifiedRects(out uWinR, out uBarR);
             bool deviated = Math.Abs(r.L - uWinR.X) > 2 || Math.Abs(r.T - uWinR.Y) > 2 || Math.Abs(nw - uWinR.Width) > 3 || Math.Abs(nh - uWinR.Height) > 3;
-            if (deviated && !ShellWin32.IsZoomed(hwnd))
+            if (deviated && !ShellWin32.IsZoomed(cur.Hwnd))
             {
+                Rectangle newRect = new Rectangle(r.L, r.T, nw, nh);
+                bool rectChanged = !useCustomWinRect || customWinRect != newRect;
                 useCustomWinRect = true;
-                customWinRect = new Rectangle(r.L, r.T, nw, nh);
-                ScheduleSaveContainerState();
+                customWinRect = newRect;
+                if (rectChanged && allowSaveContainer) ScheduleSaveContainerState();
             }
 
-            Rectangle target = ComputeBarRectAbove(hwnd);
+            Rectangle target = ComputeBarRectAbove(cur.Hwnd);
+            // 展开/收起动画进行中：同步刷新动画缓存的左/上/高，避免下一帧用旧高度把标签栏拉回去（消除缩小窗口时的延迟回跳）
+            if (verticalAnimating) { vAnimBarX = target.X; vAnimBarY = target.Y; vAnimBarH = target.Height; }
             if (this.Left != target.X || this.Top != target.Y || this.Width != target.Width || this.Height != target.Height)
             {
                 // 仅移动自身，轻量一次 SetWindowPos，避免多余重绘造成掉帧
                 ShellWin32.SetWindowPos(this.Handle, IntPtr.Zero, target.X, target.Y, target.Width, target.Height,
                     ShellWin32.SWP_NOACTIVATE | ShellWin32.SWP_SHOWWINDOW);
             }
+            return true;
+        }
+
+        protected override void OnVisibleChanged(EventArgs e)
+        {
+            if (this.Visible) hiddenByMinimize = false;
+            base.OnVisibleChanged(e);
         }
 
         // 激活任意标签：强制把软件窗口尺寸设为容器统一尺寸（PMv2 上下文保护 DPI=120 不模糊），标签栏同宽置顶贴合
@@ -2108,6 +2216,8 @@ namespace GroupPanelApp
                 }
             }
             // 标签栏内已无正在运行的标签：安静收起标签栏，不占桌面
+            hiddenByMinimize = false;
+            StopFollowClock();
             this.Hide();
             ComputeTabRects();
             Invalidate();
@@ -2201,7 +2311,9 @@ namespace GroupPanelApp
                         if (ShellWin32.IsIconic(cur.Hwnd))
                         {
                             // 用户点了软件最小化 → 软件保持最小化不动，标签栏同步收起（点社交面板可随时恢复）
+                            hiddenByMinimize = true;
                             this.Hide();
+                            StopFollowClock();
                         }
                         else
                         {
@@ -2329,6 +2441,8 @@ namespace GroupPanelApp
         public void CollapseGroupToBackground()
         {
             suppressAutoMinHide = true;
+            hiddenByMinimize = false;
+            StopFollowClock();
             foreach (ShellTabItem t in tabs)
             {
                 if (t.IsWindowAlive) ParkWindowOffscreen(t);
@@ -3766,6 +3880,7 @@ namespace GroupPanelApp
         {
             try { if (verticalAnimating || vAnimHiResOn) StopVerticalWidthAnim(false); } catch { }
             try { if (vAnimFrameClock != null) vAnimFrameClock.Stop(); } catch { }
+            StopFollowClock();
             try { watchTimer.Stop(); watchTimer.Dispose(); } catch { }
             // 关闭标签栏时绝不 SW_SHOW 拉回软件！用户自己最小化或关闭到托盘的软件保持原状；
             // 只把我们移到屏幕外停放位（-24000）的窗口用 SWP_NOSIZE 平移回桌面可见区，防止找不到窗口。

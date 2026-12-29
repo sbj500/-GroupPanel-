@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Drawing;
@@ -14,9 +14,9 @@ using System.Web.Script.Serialization;
 using Accessibility;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("2.1.5.0")]
-[assembly: AssemblyFileVersion("2.1.5.0")]
-[assembly: AssemblyInformationalVersion("2.1.5")]
+[assembly: AssemblyVersion("2.1.6.0")]
+[assembly: AssemblyFileVersion("2.1.6.0")]
+[assembly: AssemblyInformationalVersion("2.1.6")]
 
 namespace GroupPanelApp
 {
