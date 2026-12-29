@@ -55,7 +55,7 @@ New-Item -ItemType Directory -Path $outFull -Force | Out-Null
 $outAssets = Join-Path $outFull 'assets'
 New-Item -ItemType Directory -Path $outAssets -Force | Out-Null
 Copy-Item -LiteralPath (Join-Path $root 'assets\main.ico') -Destination (Join-Path $outAssets 'main.ico') -Force
-foreach ($extraIco in @('社交.ico', '论坛.ico')) {
+foreach ($extraIco in @('论坛.ico')) {
     $p = Join-Path $root "assets\$extraIco"
     if (Test-Path $p) { Copy-Item -LiteralPath $p -Destination (Join-Path $outAssets $extraIco) -Force }
 }
@@ -95,11 +95,11 @@ if (Test-Path $exampleCfg) {
     Copy-Item -LiteralPath $exampleCfg -Destination (Join-Path $outFull 'groups.example.json') -Force
 }
 
-# 7. 预编译示例分组入口 exe（社交.exe / 论坛.exe），方便直接拖入任务栏固定
+# 7. 预编译示例分组入口 exe（论坛.exe），方便直接拖入任务栏固定
 if (-not $SkipEntries) {
     $entryDir = Join-Path $outFull '分组入口'
     New-Item -ItemType Directory -Path $entryDir -Force | Out-Null
-    foreach ($entryName in @('社交', '论坛')) {
+    foreach ($entryName in @('论坛')) {
         $ico = Join-Path $root "assets\$entryName.ico"
         if (-not (Test-Path $ico)) { $ico = $iconMain }
         $entryOut = Join-Path $entryDir ($entryName + '.exe')

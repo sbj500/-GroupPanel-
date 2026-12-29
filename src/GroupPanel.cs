@@ -14,9 +14,9 @@ using System.Web.Script.Serialization;
 using Accessibility;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("2.1.6.0")]
-[assembly: AssemblyFileVersion("2.1.6.0")]
-[assembly: AssemblyInformationalVersion("2.1.6")]
+[assembly: AssemblyVersion("2.1.7.0")]
+[assembly: AssemblyFileVersion("2.1.7.0")]
+[assembly: AssemblyInformationalVersion("2.1.7")]
 
 namespace GroupPanelApp
 {
@@ -755,12 +755,6 @@ namespace GroupPanelApp
         private List<GroupDef> CreateDefaults()
         {
             List<GroupDef> list = new List<GroupDef>();
-            GroupDef social = new GroupDef { name = "社交", color = "#3B82F6" };
-            social.items.Add(new ItemDef { name = "微信", type = "app", path = FindFirstFile(@"D:\微信\Weixin\Weixin.exe"), trackExe = "Weixin", track = true });
-            social.items.Add(new ItemDef { name = "飞书", type = "app", path = FindFirstFile(@"D:\飞书\Feishu\app\Feishu.exe", @"D:\飞书\Feishu\Feishu.exe"), trackExe = "Feishu", track = true });
-            string qq = FindFirstFile(@"C:\Program Files\Tencent\QQNT\QQ.exe", @"D:\QQ\QQ.exe");
-            social.items.Add(new ItemDef { name = "QQ", type = "app", path = qq, trackExe = "QQ", track = true });
-            list.Add(social);
             GroupDef forum = new GroupDef { name = "论坛", color = "#F59E0B" };
             list.Add(forum);
             return list;
