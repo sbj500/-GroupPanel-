@@ -14,9 +14,9 @@ using System.Web.Script.Serialization;
 using Accessibility;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("2.0.2.0")]
-[assembly: AssemblyFileVersion("2.0.2.0")]
-[assembly: AssemblyInformationalVersion("2.0.2")]
+[assembly: AssemblyVersion("2.1.5.0")]
+[assembly: AssemblyFileVersion("2.1.5.0")]
+[assembly: AssemblyInformationalVersion("2.1.5")]
 
 namespace GroupPanelApp
 {
@@ -128,7 +128,11 @@ namespace GroupPanelApp
         [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr dpiContext);
         [DllImport("user32.dll")] public static extern bool SetProcessDPIAware();
         [DllImport("user32.dll")] public static extern uint GetDpiForSystem();
+        [DllImport("user32.dll")] public static extern bool GetCursorPos(out POINT lpPoint);
+        [DllImport("user32.dll")] public static extern short GetAsyncKeyState(int vKey);
         [DllImport("user32.dll")] public static extern bool ReleaseCapture();
+        [DllImport("winmm.dll")] public static extern uint timeBeginPeriod(uint uMilliseconds);
+        [DllImport("winmm.dll")] public static extern uint timeEndPeriod(uint uMilliseconds);
         [DllImport("user32.dll")] public static extern IntPtr SendMessage(IntPtr hWnd, int Msg, IntPtr wParam, IntPtr lParam);
         [DllImport("user32.dll")] public static extern IntPtr WindowFromPoint(POINT pt);
         [DllImport("user32.dll")] public static extern IntPtr GetAncestor(IntPtr hwnd, int gaFlags);
@@ -896,7 +900,7 @@ namespace GroupPanelApp
         public bool IsNoOmniboxPwaWindow(IntPtr h)
         {
             DateTime now = DateTime.Now;
-            if (omniboxCache.ContainsKey(h) && (now - omniboxCache[h].Key).TotalSeconds < 2.0) return omniboxCache[h].Value;
+            if (omniboxCache.ContainsKey(h) && (now - omniboxCache[h].Key).TotalSeconds < 600.0) return omniboxCache[h].Value;
             bool hasOmni = HasBrowserOmnibox(h);
             omniboxCache[h] = new KeyValuePair<DateTime, bool>(now, !hasOmni);
             return !hasOmni;
@@ -945,7 +949,8 @@ namespace GroupPanelApp
                 if (!IsUsableWindow(h)) continue;
                 if (inShared)
                 {
-                    if (!IsNoOmniboxPwaWindow(h)) continue;
+                    // 已被标签栏托管的窗口一定是已确认过的 PWA 窗口，跳过缓慢的跨进程 UIA 地址栏探测
+                    if (!TabShellManager.IsManagedHwnd(h) && !IsNoOmniboxPwaWindow(h)) continue;
                     if (!TitleMatchesPwaWindow(it, NativeHelper.GetWindowTextSafe(h))) continue;
                 }
                 result.Add(h);
@@ -1786,6 +1791,7 @@ namespace GroupPanelApp
                 try
                 {
                     if (mouseHookHandle != IntPtr.Zero) { Win32.UnhookWindowsHookEx(mouseHookHandle); mouseHookHandle = IntPtr.Zero; }
+                    if (mousePollTimer != null) { try { mousePollTimer.Stop(); mousePollTimer.Dispose(); } catch { } }
                     for (int i = 0; i < 9; i++) Win32.UnregisterHotKey(hostWin.Handle, 0x9101 + i);
                     mgr.RestoreAllHidden();
                     try { StopAnchors(); } catch { }
@@ -1933,50 +1939,45 @@ namespace GroupPanelApp
             return false;
         }
 
+        private static System.Windows.Forms.Timer mousePollTimer;
+        private static bool pollLButtonDown = false, pollRButtonDown = false, pollMButtonDown = false;
+
+        // 用 35ms 轻量轮询替代全局 WH_MOUSE_LL 低级鼠标钩子：
+        // 低级钩子回调运行在本程序 UI 线程上，UI 线程任何耗时都会拖慢整个系统的鼠标滑动；
+        // 轮询只在按键状态变化时才处理，完全不影响系统鼠标光标。
         private static void InstallMouseHook()
         {
-            mouseHookProc = delegate(int nCode, IntPtr wParam, IntPtr lParam)
+            mousePollTimer = new System.Windows.Forms.Timer { Interval = 35 };
+            mousePollTimer.Tick += delegate
             {
-                if (nCode >= 0)
+                try
                 {
-                    // 外部软件标题栏拖入标签栏合并：无论面板是否弹出都转发（钩子内仅做轻量记录与异步派发）
-                    int gm = wParam.ToInt32();
-                    if (gm == 0x0201 || gm == 0x0202)
+                    bool l = (Win32.GetAsyncKeyState(0x01) & 0x8000) != 0;
+                    bool r = (Win32.GetAsyncKeyState(0x02) & 0x8000) != 0;
+                    bool m = (Win32.GetAsyncKeyState(0x04) & 0x8000) != 0;
+                    bool pvL = pollLButtonDown, pvR = pollRButtonDown, pvM = pollMButtonDown;
+                    if (l == pvL && r == pvR && m == pvM) return; // 按键状态未变化时零额外开销
+                    Win32.POINT cp; Win32.GetCursorPos(out cp);
+                    pollLButtonDown = l; pollRButtonDown = r; pollMButtonDown = m;
+
+                    if (l != pvL) TabShellManager.OnGlobalMouse(l ? 0x0201 : 0x0202, cp.X, cp.Y);
+
+                    if (popup != null && !popup.IsDisposed && popup.Visible)
                     {
-                        try
+                        if ((l && !pvL) || (r && !pvR) || (m && !pvM))
                         {
-                            MSLLHOOKSTRUCT hs0 = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-                            TabShellManager.OnGlobalMouse(gm, hs0.ptX, hs0.ptY);
-                        }
-                        catch { }
-                    }
-                }
-                if (nCode >= 0 && popup != null && !popup.IsDisposed && popup.Visible)
-                {
-                    int msgId = wParam.ToInt32();
-                    if (msgId == 0x0201 || msgId == 0x0204 || msgId == 0x0207)
-                    {
-                        try
-                        {
-                            MSLLHOOKSTRUCT hs = (MSLLHOOKSTRUCT)Marshal.PtrToStructure(lParam, typeof(MSLLHOOKSTRUCT));
-                            int px = hs.ptX, py = hs.ptY;
-                            // 关键：在鼠标按下这一瞬间原子判断点是否在自家窗口（菜单/按钮/选择框）上。
-                            // 否则等异步执行时按钮已关闭窗口，会把点在自家按钮误判成点在桌面空白处。
-                            if (!IsPointOnOwnProcessWindow(px, py))
+                            if (!IsPointOnOwnProcessWindow(cp.X, cp.Y))
                             {
-                                if (popup.IsHandleCreated && !popup.IsDisposed)
-                                {
+                                int px = cp.X, py = cp.Y;
+                                if (popup.IsHandleCreated)
                                     popup.BeginInvoke((Action)delegate { HandleOutsideMouseDown(px, py); });
-                                }
                             }
                         }
-                        catch { }
                     }
                 }
-                return Win32.CallNextHookEx(mouseHookHandle, nCode, wParam, lParam);
+                catch { }
             };
-            IntPtr hMod = Win32.LoadLibrary("user32.dll");
-            mouseHookHandle = Win32.SetWindowsHookEx(14, mouseHookProc, hMod, 0);
+            mousePollTimer.Start();
         }
         struct MSLLHOOKSTRUCT { public int ptX; public int ptY; public uint mouseData; public uint flags; public uint time; public IntPtr dwExtraInfo; }
 
@@ -2020,15 +2021,16 @@ namespace GroupPanelApp
 
         [System.Runtime.InteropServices.DllImport("user32.dll")] private static extern bool PostMessage(IntPtr hWnd, uint Msg, IntPtr wParam, IntPtr lParam);
 
-        private static void StopAnchorForGroup(string groupName)
+        private static void StopAnchorForGroup(string baseDir, string groupName)
         {
-            if (mgr == null) return;
+            if (string.IsNullOrEmpty(baseDir)) return;
             try
             {
                 string safeName = string.Join("_", groupName.Split(Path.GetInvalidFileNameChars()));
-                string expectedExe = Path.GetFullPath(Path.Combine(mgr.BaseDir, "分组入口", safeName + ".exe"));
+                string expectedExe = Path.GetFullPath(Path.Combine(baseDir, "分组入口", safeName + ".exe"));
                 List<Process> targets = new List<Process>();
-                foreach (Process pr in Process.GetProcesses())
+                // 按进程名过滤（锚点 exe 固定为 分组入口\组名.exe），避免遍历全部进程访问 MainModule 造成数百毫秒开销
+                foreach (Process pr in Process.GetProcessesByName(safeName))
                 {
                     try
                     {
@@ -2055,23 +2057,41 @@ namespace GroupPanelApp
             catch { }
         }
 
+        private static int anchorSyncBusy = 0;
+
+        // 锚点状态同步涉及进程启动/结束等待（StopAnchorForGroup 可阻塞 1~2 秒），
+        // 必须放到后台线程执行，绝不能在 UI 线程上阻塞（否则全局鼠标/界面全部卡顿）。
         public static void SyncAnchors()
         {
             if (mgr == null) return;
+            if (System.Threading.Interlocked.CompareExchange(ref anchorSyncBusy, 1, 0) != 0) return;
+            string baseDir = mgr.BaseDir;
+            List<string> names = new List<string>();
+            try { foreach (GroupDef g in mgr.Groups) if (!string.IsNullOrWhiteSpace(g.name)) names.Add(g.name); }
+            catch { }
+            System.Threading.ThreadPool.QueueUserWorkItem(delegate
+            {
+                try { SyncAnchorsCore(baseDir, names); }
+                catch { }
+                finally { System.Threading.Interlocked.Exchange(ref anchorSyncBusy, 0); }
+            });
+        }
+
+        private static void SyncAnchorsCore(string baseDir, List<string> names)
+        {
             try
             {
-                string entryDir = Path.Combine(mgr.BaseDir, "分组入口");
-                foreach (GroupDef g in mgr.Groups)
+                string entryDir = Path.Combine(baseDir, "分组入口");
+                foreach (string gname in names)
                 {
-                    if (string.IsNullOrWhiteSpace(g.name)) continue;
                     // 已固定（Pin）到任务栏的分组：不再运行锚点进程，并清掉正在跑的锚点，避免合并出系统缩略图预览
-                    if (IsGroupPinnedToTaskbar(g.name))
+                    if (IsGroupPinnedToTaskbar(gname))
                     {
-                        StopAnchorForGroup(g.name);
+                        StopAnchorForGroup(baseDir, gname);
                         continue;
                     }
-                    if (IsAnchorRunning(g.name)) continue;
-                    string safeName = string.Join("_", g.name.Split(Path.GetInvalidFileNameChars()));
+                    if (IsAnchorRunning(gname)) continue;
+                    string safeName = string.Join("_", gname.Split(Path.GetInvalidFileNameChars()));
                     string exe = Path.Combine(entryDir, safeName + ".exe");
                     if (File.Exists(exe))
                     {

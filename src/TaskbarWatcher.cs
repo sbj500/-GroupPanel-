@@ -42,6 +42,8 @@ namespace GroupPanelApp
         // 用户在任务栏点击/外部点击关闭弹窗后，暂时抑制悬停自动重弹，直到鼠标离开任务栏（与原生菜单一致）
         private bool hoverBlockedUntilLeaveTb = false;
         private string suppressedGroup = null;
+        private bool lastTickInTaskbar = false;
+        private int tickN = 0;
 
         private MethodInfo mName;
         private MethodInfo mLoc;
@@ -236,8 +238,18 @@ namespace GroupPanelApp
                     suppressedGroup = null;
                 }
 
-                RefreshButtons(false);
-                SuppressSystemPopupsNearPopup();
+                // 只有鼠标在任务栏上、弹窗可见或首次尚无按钮缓存时才刷新任务栏按钮的 MSAA 数据；
+                // 鼠标在其它位置（如操作垂直标签栏）时跳过昂贵的跨进程 MSAA 查询，避免抢占 UI 线程造成鼠标迟滞
+                bool popupShowing = Program.popup != null && !Program.popup.IsDisposed && Program.popup.Visible;
+                bool justEnteredTb = inTb && !lastTickInTaskbar;
+                lastTickInTaskbar = inTb;
+                tickN++;
+                // 弹窗打开时按钮缓存改为 ~300ms 刷新一次（原每 100ms 调一次 MSAA 遍历，弹窗悬停时鼠标发涩）；
+                // 尚无按钮缓存时也只每 5 个 tick 重试一次，避免任务栏枚举失败时空转
+                bool popupNeedRefresh = popupShowing && (tickN % 3 == 0);
+                bool emptyRetry = buttons.Count == 0 && (tickN % 5 == 0);
+                if (inTb || justEnteredTb || popupNeedRefresh || emptyRetry) RefreshButtons(justEnteredTb);
+                if (popupShowing && (tickN % 2 == 0)) SuppressSystemPopupsNearPopup();
 
                 GroupDef hoverG = null;
                 Rectangle hoverR = Rectangle.Empty;
@@ -275,7 +287,7 @@ namespace GroupPanelApp
                         hoverGroupName = key;
                         hoverStart = now;
                     }
-                    else if ((now - hoverStart).TotalMilliseconds >= 220)
+                    else if ((now - hoverStart).TotalMilliseconds >= 80)
                     {
                         Program.ShowGroupAboveButton(hoverG, hoverR, true);
                         hoverStart = now; // ShowAboveRect 对已显示的同组悬停有快速返回，不会重复 Rebuild

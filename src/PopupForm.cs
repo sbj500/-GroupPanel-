@@ -62,8 +62,12 @@ namespace GroupPanelApp
         private class GhostRow { public ItemDef item; public float fromY, curY, toY; public int height, clipTop; public float curAlpha = 1f; }
         private class RippleFx { public Rectangle bounds; public PointF center; public DateTime start; public int duration = 360; }
 
-        private Timer animTimer;
+        private GpAnimClock animFrameClock; // 高精度动画节拍器（~99fps，见 GpAnimClock）
         private DateTime lastAnimTick = DateTime.Now;
+        // 高精度动画时钟：用 Stopwatch 取帧间隔（DateTime.Now 只有 ~15.6ms 粒度，10ms 帧会忽快忽慢造成抖动）
+        private readonly Stopwatch animClock = Stopwatch.StartNew();
+        private double lastAnimTickMs = 0;
+        private bool animHiResOn = false;
         private bool showAnimActive = false;
         private DateTime showAnimStart;
         private int showAnimDuration = 220;
@@ -166,8 +170,7 @@ namespace GroupPanelApp
 
             scrollAnimTimer = new Timer { Interval = 50 }; // 保留字段兼容，滚动由统一动画时钟平滑驱动
 
-            animTimer = new Timer { Interval = 12 };
-            animTimer.Tick += AnimTick;
+            // 动画时钟在 EnsureAnimTimer 中按需创建（GpAnimClock，10ms 节拍 ≈ 100fps，实测约 99fps）
 
             KeyDown += delegate(object s, KeyEventArgs e) { if (e.KeyCode == Keys.Escape) Hide(); };
         }
@@ -359,6 +362,17 @@ namespace GroupPanelApp
         private void DrawTextG(Graphics g, string text, Font font, Rectangle rect, Color color, StringAlignment align)
         {
             if (string.IsNullOrEmpty(text) || rect.Width <= 0 || rect.Height <= 0) return;
+            // 稳定画面使用原生 GDI 文本：整数像素布局与系统 ClearType，避免 GDI+ 小字号发虚
+            if (curDrawAlpha >= 0.995f)
+            {
+                TextFormatFlags flags = TextFormatFlags.SingleLine | TextFormatFlags.VerticalCenter | TextFormatFlags.EndEllipsis | TextFormatFlags.NoPrefix | TextFormatFlags.NoPadding;
+                if (align == StringAlignment.Center) flags |= TextFormatFlags.HorizontalCenter;
+                else if (align == StringAlignment.Far) flags |= TextFormatFlags.Right;
+                else flags |= TextFormatFlags.Left;
+                TextRenderer.DrawText(g, text, font, rect, color, flags);
+                return;
+            }
+            // 淡入淡出期间保留 GDI+ alpha 合成，避免动画文字突然不透明
             using (StringFormat sf = new StringFormat(StringFormatFlags.NoWrap))
             {
                 sf.Alignment = align;
@@ -386,11 +400,29 @@ namespace GroupPanelApp
             return new Font("Microsoft YaHei UI", px, st, GraphicsUnit.Pixel);
         }
 
+        // 绘制热路径字体缓存（每帧复用同一 Font，避免 99fps 动画时每帧大量 Font/GDI 句柄分配引发 GC 卡顿）
+        private readonly Dictionary<string, Font> paintFontCache = new Dictionary<string, Font>();
+        private Font FCache(float pt, FontStyle st)
+        {
+            int px = (int)Math.Round(pt * 4f / 3f * Program.DpiScale);
+            if (px < 12) px = 12;
+            string key = px.ToString() + "|" + (int)st;
+            Font f;
+            if (!paintFontCache.TryGetValue(key, out f))
+            {
+                f = new Font("Microsoft YaHei UI", px, st, GraphicsUnit.Pixel);
+                paintFontCache[key] = f;
+            }
+            return f;
+        }
+
         public void RefreshDpiScale()
         {
             Font oldF = Font;
             Font = F(9.5f);
             try { if (oldF != null) oldF.Dispose(); } catch { }
+            // 缩放过期后清空绘制字体缓存，按新 DPI 重新创建
+            try { foreach (Font cf2 in paintFontCache.Values) { try { cf2.Dispose(); } catch { } } paintFontCache.Clear(); } catch { }
             Rebuild();
             ComputeFixedButtons();
             UpdateWindowRegion();
@@ -440,9 +472,8 @@ namespace GroupPanelApp
 
                 DrawRipplesFor(g, r, gp);
 
-                Font f = F(9f, FontStyle.Bold);
+                Font f = FCache(9f, primary ? FontStyle.Bold : FontStyle.Regular);
                 DrawTextG(g, text, f, r, primary && !DarkGlass ? Color.FromArgb(255, 30, 64, 175) : ClrMainText, StringAlignment.Center);
-                f.Dispose();
             }
         }
 
@@ -734,7 +765,7 @@ namespace GroupPanelApp
             if (targetScroll > maxS) targetScroll = maxS;
             if (scrollOffset > maxS) scrollOffset = maxS;
             ApplyReflowAfterLayout(oldRowsSnapshot, Visible && !hideAnimActive);
-            if (!animTimer.Enabled) scrollPosF = scrollOffset;
+            if (!AnimRunning) scrollPosF = scrollOffset;
             if (IsHandleCreated) Invalidate(true);
         }
 
@@ -1138,6 +1169,11 @@ namespace GroupPanelApp
         protected override void WndProc(ref Message m)
         {
             if (m.Msg == 0x0014) { m.Result = new IntPtr(1); return; } // WM_ERASEBKGND
+            if (m.Msg == GpAnimClock.WM_TICK)
+            {
+                try { if (animFrameClock != null) animFrameClock.Dispatch(); } catch { }
+                return;
+            }
             base.WndProc(ref m);
         }
 
@@ -1184,7 +1220,7 @@ namespace GroupPanelApp
 
             string gname = group != null ? group.name : "分组";
             int lblRight = topDockRect.Left - S(8);
-            using (Font gtitleF = F(11f, FontStyle.Bold)) DrawTextG(g, gname, gtitleF, new Rectangle(grpBadge.Right + S(8), 0, Math.Max(40, lblRight - grpBadge.Right - S(8)), TopBarHeight()), ClrMainText, StringAlignment.Near);
+            DrawTextG(g, gname, FCache(11f, FontStyle.Bold), new Rectangle(grpBadge.Right + S(8), 0, Math.Max(40, lblRight - grpBadge.Right - S(8)), TopBarHeight()), ClrMainText, StringAlignment.Near);
 
             DrawFloatingDock(g, topDockRect);
             DrawDockItem(g, rBtnAdd, "+ 添加", "btn:add", false);
@@ -1215,10 +1251,10 @@ namespace GroupPanelApp
                 }
             }
 
-            Font secFont = F(8f);
-            Font nameFont = F(10f, FontStyle.Bold);
-            Font winFont = F(9.5f, FontStyle.Regular);
-            Font tagFont = F(8f);
+            Font secFont = FCache(8f, FontStyle.Regular);
+            Font nameFont = FCache(10f, FontStyle.Bold);
+            Font winFont = FCache(9.5f, FontStyle.Regular);
+            Font tagFont = FCache(8f, FontStyle.Regular);
 
             foreach (RowModel rm in rows)
             {
@@ -1232,8 +1268,7 @@ namespace GroupPanelApp
                 }
                 else if (rm.kind == 4)
                 {
-                    using (Font ef = F(8.5f))
-                        DrawTextG(g, rm.text, ef, new Rectangle(r.Left + S(8), r.Top, r.Width - S(16), r.Height), ClrMutedText, StringAlignment.Near);
+                    DrawTextG(g, rm.text, FCache(8.5f, FontStyle.Regular), new Rectangle(r.Left + S(8), r.Top, r.Width - S(16), r.Height), ClrMutedText, StringAlignment.Near);
                 }
                 else if (rm.kind == 2)
                 {
@@ -1274,8 +1309,7 @@ namespace GroupPanelApp
             }
             curDrawAlpha = contentAlpha;
 
-            secFont.Dispose(); nameFont.Dispose(); winFont.Dispose(); tagFont.Dispose();
-            g.Restore(savedState);
+                        g.Restore(savedState);
 
             // 自绘细玻璃滚动条
             int maxS = MaxScroll();
@@ -1365,9 +1399,8 @@ namespace GroupPanelApp
                 using (Pen p = new Pen(MulA(border, curDrawAlpha), 1f)) g.DrawPath(p, gp);
                 DrawRipplesFor(g, r, gp);
             }
-            // 9pt 粗体 + 整数像素字号，在玻璃背景上保持清楚、统一的按钮文字
-            using (Font f = F(9f, FontStyle.Bold))
-                DrawTextG(g, text, f, r, active && !DarkGlass ? Color.FromArgb(255, 30, 64, 175) : ClrMainText, StringAlignment.Center);
+            // 原生 GDI 文本 + 整数像素字号；仅选中项加粗，避免小字号笔画糊在一起
+            DrawTextG(g, text, FCache(9f, active ? FontStyle.Bold : FontStyle.Regular), r, active && !DarkGlass ? Color.FromArgb(255, 30, 64, 175) : ClrMainText, StringAlignment.Center);
         }
 
         private static readonly Color[] CatPalette = new Color[]
@@ -1382,13 +1415,28 @@ namespace GroupPanelApp
 
         // ==================== 流畅交互动画引擎 ====================
 
+        private bool AnimRunning { get { return animFrameClock != null && animFrameClock.Running; } }
+
         private void EnsureAnimTimer()
         {
-            if (!animTimer.Enabled)
+            if (!AnimRunning)
             {
                 lastAnimTick = DateTime.Now;
-                animTimer.Start();
+                lastAnimTickMs = animClock.Elapsed.TotalMilliseconds;
+                if (!animHiResOn) { try { Win32.timeBeginPeriod(1); animHiResOn = true; } catch { } }
+                if (animFrameClock == null)
+                {
+                    animFrameClock = new GpAnimClock();
+                    animFrameClock.Tick += AnimTick;
+                }
+                animFrameClock.Start(this, 10);
             }
+        }
+
+        private void StopAnimTimer()
+        {
+            if (animFrameClock != null) animFrameClock.Stop();
+            if (animHiResOn) { try { Win32.timeEndPeriod(1); } catch { } animHiResOn = false; }
         }
 
         private static float EaseOutCubic(float t)
@@ -1456,7 +1504,7 @@ namespace GroupPanelApp
                 if (sy < scr0.WorkingArea.Top + S(4)) sy = scr0.WorkingArea.Top + S(4);
                 showFromRect = new Rectangle(sx, sy, sw, sh);
                 showToRect = target;
-                showAnimDuration = fromHover ? 210 : 240;
+                showAnimDuration = fromHover ? 120 : 160;
                 showOvershoot = overshoot;
                 showAnimStart = DateTime.Now;
                 contentAlpha = 0f;
@@ -1536,6 +1584,7 @@ namespace GroupPanelApp
             hoverKey = ""; hoverVisualKey = ""; hoverMoreVisualKey = "";
             pressedKey = ""; pressedVisualKey = "";
             ghosts.Clear(); ripples.Clear();
+            try { StopAnimTimer(); } catch { }
         }
 
         private void ApplyReflowAfterLayout(List<RowModel> oldRows, bool animate)
@@ -1696,9 +1745,10 @@ namespace GroupPanelApp
         private void AnimTick(object sender, EventArgs e)
         {
             DateTime now = DateTime.Now;
-            double dt = (now - lastAnimTick).TotalMilliseconds;
-            lastAnimTick = now;
-            if (dt < 4) dt = 4; if (dt > 50) dt = 50;
+            double nowMs = animClock.Elapsed.TotalMilliseconds;
+            double dt = nowMs - lastAnimTickMs;
+            lastAnimTickMs = nowMs;
+            if (dt < 2) dt = 2; if (dt > 50) dt = 50;
 
             bool needRepaint = false;
             bool keepRunning = false;
@@ -1866,7 +1916,7 @@ namespace GroupPanelApp
             }
 
             if (needRepaint && IsHandleCreated) Invalidate(false);
-            if (!keepRunning) animTimer.Stop();
+            if (!keepRunning) StopAnimTimer();
         }
 
         // 为 GhostRow 附加自增计时
@@ -1916,13 +1966,13 @@ namespace GroupPanelApp
                 g.FillEllipse(db, barR.Left + S(11), barR.Top + (barR.Height - dotD) / 2, dotD, dotD);
 
             // 分类名称 + 数量（GDI+ 绘制保证亚克力下清晰）
-            Font cf = F(8.5f, FontStyle.Bold);
+            Font cf = FCache(8.5f, FontStyle.Bold);
             int textLeft = barR.Left + S(27);
             SizeF tsz = g.MeasureString(rm.text, cf);
             Rectangle tr = new Rectangle(textLeft, barR.Top, Math.Max(S(40), (int)tsz.Width + S(10)), barR.Height);
             DrawTextG(g, rm.text, cf, tr, ClrMainText, StringAlignment.Near);
 
-            Font nf = F(8f);
+            Font nf = FCache(8f, FontStyle.Regular);
             Rectangle nr = new Rectangle(tr.Right - S(2), barR.Top, S(90), barR.Height);
             DrawTextG(g, rm.itemCount.ToString() + " 项", nf, nr, ClrMutedText, StringAlignment.Near);
 
@@ -1939,7 +1989,7 @@ namespace GroupPanelApp
                 using (SolidBrush hb = new SolidBrush(Color.FromArgb(ha, 255, 255, 255)))
                     g.FillEllipse(hb, menuCx - S(11), menuCy - S(11), S(22), S(22));
             }
-            using (Font dotsF = F(10f, FontStyle.Bold)) DrawTextG(g, "···", dotsF, new Rectangle(menuCx - S(16), barR.Top - S(3), S(32), barR.Height), ClrSubText, StringAlignment.Center);
+            DrawTextG(g, "···", FCache(10f, FontStyle.Bold), new Rectangle(menuCx - S(16), barR.Top - S(3), S(32), barR.Height), ClrSubText, StringAlignment.Center);
 
             // 箭头：展开向下 ▾，收起向右 ▸（带 90° 旋转动画）
             float colP = GetAnimCollapseProgress(rm);
@@ -1954,8 +2004,7 @@ namespace GroupPanelApp
             PointF l2 = new PointF(acx - ux * S(3) + vx * S(4), acy - uy * S(3) + vy * S(4));
             using (SolidBrush ab = new SolidBrush(MulA(ClrSubText, am))) g.FillPolygon(ab, new PointF[] { l1, tip, l2 });
 
-            cf.Dispose(); nf.Dispose();
-        }
+                    }
 
         private void DrawItemCard(Graphics g, Rectangle r, RowModel rm, Font nameFont, Font tagFont)
         {
@@ -2054,7 +2103,7 @@ namespace GroupPanelApp
                 using (SolidBrush eb = new SolidBrush(Color.FromArgb(Math.Min(255, ea), 255, 255, 255)))
                     g.FillPath(eb, egp);
             }
-            using (Font dotsF = F(10f, FontStyle.Bold)) DrawTextG(g, "···", dotsF, new Rectangle(editRect.X, editRect.Y - S(4), editRect.Width, editRect.Height), ClrSubText, StringAlignment.Center);
+            DrawTextG(g, "···", FCache(10f, FontStyle.Bold), new Rectangle(editRect.X, editRect.Y - S(4), editRect.Width, editRect.Height), ClrSubText, StringAlignment.Center);
         }
 
         private float GetAnimCollapseProgress(RowModel rm)
@@ -2062,7 +2111,7 @@ namespace GroupPanelApp
             string k = rm.animKey + "__tri";
             float target = rm.isCollapsed ? 1f : 0f;
             float v = triVals.ContainsKey(k) ? triVals[k] : target;
-            if (!animTimer.Enabled)
+            if (!AnimRunning)
             {
                 // 若时钟未运行但状态刚翻转，保证时钟启动完成旋转
                 if (Math.Abs(target - v) > 0.01f) EnsureAnimTimer();

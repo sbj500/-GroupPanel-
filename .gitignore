@@ -17,6 +17,8 @@ glass.cfg
 hover.cfg
 panel_size.cfg
 standalone_items.txt
+tabbar_vertical.cfg
+tabbar_container.cfg
 run.log
 *.log
 异常日志.txt
