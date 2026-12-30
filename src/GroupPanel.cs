@@ -14,9 +14,9 @@ using System.Web.Script.Serialization;
 using Accessibility;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("2.1.8.0")]
-[assembly: AssemblyFileVersion("2.1.8.0")]
-[assembly: AssemblyInformationalVersion("2.1.8")]
+[assembly: AssemblyVersion("2.1.9.0")]
+[assembly: AssemblyFileVersion("2.1.9.0")]
+[assembly: AssemblyInformationalVersion("2.1.9")]
 
 namespace GroupPanelApp
 {
@@ -1216,17 +1216,36 @@ namespace GroupPanelApp
             }
 
             // 托盘驻留软件（进程在但无可见窗口）：启动一次原快捷方式触发单实例唤醒；未运行则正常启动
+            Process p = null;
             try
             {
                 ProcessStartInfo psi = new ProcessStartInfo(it.path, it.args ?? "");
                 psi.UseShellExecute = true;
-                Process p = Process.Start(psi);
-                if (p != null && !IsSharedHostName(p.ProcessName)) { ExtraTrackedPids.Add(p.Id); }
+                p = Process.Start(psi);
             }
             catch (Exception ex)
             {
                 MessageBox.Show("启动失败：" + ex.Message + "\n\n路径：" + it.path, "分组容器", MessageBoxButtons.OK, MessageBoxIcon.Warning);
                 return;
+            }
+            // 注意：Yandex 网页应用等快捷方式由 browser_proxy 等“启动代理”拉起后代理进程会立刻退出，
+            // 此时访问 Process.ProcessName / Id 会抛「进程已退出，因此无法获得所请求的信息」；必须在独立 try 中容错，绝不能当成启动失败。
+            if (p != null)
+            {
+                try
+                {
+                    bool sharedHost = IsSharedHostName(it.trackExe);
+                    if (!sharedHost)
+                    {
+                        try { if (!p.HasExited) sharedHost = IsSharedHostName(p.ProcessName); } catch { }
+                    }
+                    if (!sharedHost)
+                    {
+                        try { if (!p.HasExited) ExtraTrackedPids.Add(p.Id); } catch { }
+                    }
+                }
+                catch { }
+                finally { try { p.Dispose(); } catch { } }
             }
 
             // 延迟隐藏新窗口并切到前台（托盘唤醒/冷启动可能需要 1~3 秒，最多尝试 4 次，命中一次即停）
