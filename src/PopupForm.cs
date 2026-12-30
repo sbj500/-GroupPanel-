@@ -2617,6 +2617,7 @@ namespace GroupPanelApp
             if (p == null || p.Count == 0) return;
             ItemDef res = NativeHelper.BuildItemFromFile(p[0]);
             it.path = res.path; it.trackExe = res.trackExe; it.args = res.args;
+            it.appId = res.appId;
             it.icon = res.icon;
             if (res.type == "url") { it.type = "url"; it.url = res.url; }
             it.track = true;

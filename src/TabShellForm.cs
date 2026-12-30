@@ -491,6 +491,11 @@ namespace GroupPanelApp
                 cands.Add(h);
             }
             if (cands.Count == 0) return IntPtr.Zero;
+            // 优先按网页应用 app-id / 窗口 AppUserModelID 精准匹配（Yandex / Edge / Chrome 的 PWA 窗口标题可能与快捷方式名不同）
+            foreach (IntPtr h in cands)
+            {
+                if (GroupManager.WindowMatchesItemAppId(it, h)) return h;
+            }
             // 优先选标题匹配项名称的候选
             foreach (IntPtr h in cands)
             {
@@ -741,6 +746,7 @@ namespace GroupPanelApp
                 string u = n.ToLowerInvariant();
                 if (u == "msedge_proxy") extra.Add("msedge");
                 else if (u == "chrome_proxy") extra.Add("chrome");
+                else if (u == "browser_proxy" || u == "yandexbrowser_proxy") extra.Add("browser");
                 else if (u == "weixin") extra.Add("WeChat");
             }
             foreach (string e in extra) names.Add(e);
@@ -803,16 +809,21 @@ namespace GroupPanelApp
 
                 if (inS)
                 {
-                    if (cl != "Chrome_WidgetWin_1" && cl != "Chrome_WidgetWin_2") continue;
-                    if (cl == "Chrome_WidgetWin_2")
+                    // 优先按窗口 AppUserModelID 精准匹配网页应用 app-id（Yandex / Edge / Chrome 通用，不依赖标题、不走 UIA）
+                    bool byApp = GroupManager.WindowMatchesItemAppId(it, h);
+                    if (!byApp)
                     {
-                        // Chrome_WidgetWin_2 是 Chromium 原生 PWA/应用窗口类，直接按标题匹配即可（含单字符名称精确匹配）
-                        if (!GroupManager.TitleMatchesPwaWindow(it, title) && !GroupManager.TitleMatchesItem(it, title)) continue;
-                    }
-                    else
-                    {
-                        if (!GroupManager.TitleMatchesPwaWindow(it, title) && !GroupManager.TitleMatchesItem(it, title) && !title.StartsWith(it.name + "（")) continue;
-                        try { if (!IsManagedHwnd(h) && !mgr.IsNoOmniboxPwaWindow(h)) continue; } catch { continue; }
+                        if (cl != "Chrome_WidgetWin_1" && cl != "Chrome_WidgetWin_2") continue;
+                        if (cl == "Chrome_WidgetWin_2")
+                        {
+                            // Chrome_WidgetWin_2 是 Chromium 原生 PWA/应用窗口类，直接按标题匹配即可（含单字符名称精确匹配）
+                            if (!GroupManager.TitleMatchesPwaWindow(it, title) && !GroupManager.TitleMatchesItem(it, title)) continue;
+                        }
+                        else
+                        {
+                            if (!GroupManager.TitleMatchesPwaWindow(it, title) && !GroupManager.TitleMatchesItem(it, title) && !title.StartsWith(it.name + "（")) continue;
+                            try { if (!IsManagedHwnd(h) && !mgr.IsNoOmniboxPwaWindow(h)) continue; } catch { continue; }
+                        }
                     }
                 }
                 else
@@ -2249,8 +2260,20 @@ namespace GroupPanelApp
                     {
                         if ((DateTime.Now - tp.LaunchTime).TotalSeconds > 50)
                         {
+                            bool wasActive = this.Visible && tabs.IndexOf(tp) == activeIndex;
+                            bool anyOtherAlive = false, anyOtherLaunching = false;
+                            foreach (ShellTabItem o in tabs)
+                            {
+                                if (ReferenceEquals(o, tp)) continue;
+                                if (o.IsWindowAlive) anyOtherAlive = true;
+                                if (o.Launching) anyOtherLaunching = true;
+                            }
                             tp.Launching = false;
+                            tp.PreLaunchHwnds = null;
+                            tp.PreLaunchPids = null;
                             dirty = true;
+                            // 启动超时仍未能收编窗口（例如被浏览器/系统拒绝）：不要留下一个悬浮空标签栏，自动切走或收起，保证可正常关闭
+                            if (wasActive && (anyOtherAlive || !anyOtherLaunching)) { SwitchToNextVisibleOrHide(); return; }
                             continue;
                         }
                         if (!tp.IsWindowAlive && tp.RefItem != null)
@@ -2445,6 +2468,10 @@ namespace GroupPanelApp
             StopFollowClock();
             foreach (ShellTabItem t in tabs)
             {
+                // 收起时同时取消仍在“启动中”的标签等待，避免后台定时器稍后又把已收起的标签栏拉起或抢绑窗口
+                t.Launching = false;
+                t.PreLaunchHwnds = null;
+                t.PreLaunchPids = null;
                 if (t.IsWindowAlive) ParkWindowOffscreen(t);
             }
             this.Hide();

@@ -14,9 +14,9 @@ using System.Web.Script.Serialization;
 using Accessibility;
 using System.Windows.Forms;
 
-[assembly: AssemblyVersion("2.1.7.0")]
-[assembly: AssemblyFileVersion("2.1.7.0")]
-[assembly: AssemblyInformationalVersion("2.1.7")]
+[assembly: AssemblyVersion("2.1.8.0")]
+[assembly: AssemblyFileVersion("2.1.8.0")]
+[assembly: AssemblyInformationalVersion("2.1.8")]
 
 namespace GroupPanelApp
 {
@@ -31,7 +31,8 @@ namespace GroupPanelApp
         public string trackExe { get; set; } // 用于匹配进程名的 exe 基名
         public bool track { get; set; }      // 是否隐藏该软件窗口的任务栏图标
         public string cat { get; set; }      // 二级分类名（空字符串 = 未分类）
-        public ItemDef() { type = "app"; path = ""; args = ""; url = ""; name = ""; icon = ""; trackExe = ""; track = true; cat = ""; }
+        public string appId { get; set; }    // PWA / 网页应用 app-id（用于按窗口 AppUserModelID 精准识别，兼容 Yandex 等 Chromium 浏览器）
+        public ItemDef() { type = "app"; path = ""; args = ""; url = ""; name = ""; icon = ""; trackExe = ""; track = true; cat = ""; appId = ""; }
     }
 
     public class GroupDef
@@ -334,6 +335,97 @@ namespace GroupPanelApp
             catch { return ""; }
         }
 
+        // ===== 窗口 AppUserModelID 读取（用于识别 Chromium 系 PWA / 网页应用窗口：Edge / Chrome / Yandex 等） =====
+        [StructLayout(LayoutKind.Sequential, Pack = 4)]
+        private struct PROPERTYKEY { public Guid fmtid; public uint pid; }
+
+        // 手工布局 PROPVARIANT（64 位 24 字节 / 32 位 16 字节），只读取字符串型 AUMID，避免 COM Variant 自动封送不兼容
+        [StructLayout(LayoutKind.Sequential)]
+        private struct PROPVARIANT
+        {
+            public ushort vt; public ushort r1; public ushort r2; public ushort r3;
+            public IntPtr p; public IntPtr p2;
+        }
+
+        [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"), InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
+        private interface IPropertyStore
+        {
+            [PreserveSig] int GetCount(out uint cProps);
+            [PreserveSig] int GetAt(uint iProp, out PROPERTYKEY pkey);
+            [PreserveSig] int GetValue(ref PROPERTYKEY key, out PROPVARIANT pv);
+            [PreserveSig] int SetValue(ref PROPERTYKEY key, ref PROPVARIANT pv);
+            [PreserveSig] int Commit();
+        }
+
+        [DllImport("shell32.dll", PreserveSig = true)]
+        private static extern int SHGetPropertyStoreForWindow(IntPtr hwnd, ref Guid iid, [MarshalAs(UnmanagedType.Interface)] out IPropertyStore propertyStore);
+        [DllImport("ole32.dll")] private static extern int PropVariantClear(ref PROPVARIANT pv);
+
+        private static readonly Guid IID_IPropertyStore = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
+        private static readonly Guid FMTID_AppUserModel = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
+        private static Dictionary<IntPtr, KeyValuePair<DateTime, string>> _aumidCache = new Dictionary<IntPtr, KeyValuePair<DateTime, string>>();
+
+        public static string GetWindowAppUserModelIdRaw(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return "";
+            IPropertyStore ps = null;
+            try
+            {
+                Guid iid = IID_IPropertyStore;
+                int hr = SHGetPropertyStoreForWindow(hwnd, ref iid, out ps);
+                if (hr != 0 || ps == null) return "";
+                PROPERTYKEY key = new PROPERTYKEY();
+                key.fmtid = FMTID_AppUserModel;
+                key.pid = 5; // PKEY_AppUserModel_ID
+                PROPVARIANT pv;
+                hr = ps.GetValue(ref key, out pv);
+                if (hr != 0) return "";
+                try
+                {
+                    if (pv.vt == 31 && pv.p != IntPtr.Zero) return Marshal.PtrToStringUni(pv.p) ?? ""; // VT_LPWSTR
+                    if (pv.vt == 8 && pv.p != IntPtr.Zero) return Marshal.PtrToStringBSTR(pv.p) ?? "";  // VT_BSTR
+                    return "";
+                }
+                finally { try { PropVariantClear(ref pv); } catch { } }
+            }
+            catch { return ""; }
+            finally { try { if (ps != null) Marshal.ReleaseComObject(ps); } catch { } }
+        }
+
+        public static string GetWindowAppUserModelId(IntPtr hwnd)
+        {
+            if (hwnd == IntPtr.Zero) return "";
+            DateTime now = DateTime.Now;
+            KeyValuePair<DateTime, string> kv;
+            if (_aumidCache.TryGetValue(hwnd, out kv) && (now - kv.Key).TotalMilliseconds < 15000) return kv.Value;
+            string id = GetWindowAppUserModelIdRaw(hwnd);
+            if (_aumidCache.Count > 800) _aumidCache.Clear();
+            _aumidCache[hwnd] = new KeyValuePair<DateTime, string>(now, id);
+            return id;
+        }
+
+        // 从快捷方式参数中提取 --app-id=xxx（Yandex / Edge / Chrome 安装的网页应用均使用该参数）
+        public static string ExtractAppId(string args)
+        {
+            if (string.IsNullOrEmpty(args)) return "";
+            Match m = Regex.Match(args, "(?:^|\\s)--app-id(?:=|\\s+)(?:\"([^\"]+)\"|'([^']+)'|([^\\s\"']+))", RegexOptions.IgnoreCase);
+            if (!m.Success) return "";
+            for (int i = 1; i < m.Groups.Count; i++)
+            {
+                if (m.Groups[i].Success && !string.IsNullOrEmpty(m.Groups[i].Value)) return m.Groups[i].Value.Trim();
+            }
+            return "";
+        }
+
+        // Chromium 系网页应用窗口的 AUMID 通常形如 Chrome._crx_<appid> / MicrosoftEdge._crx_<appid> / browser._crx_<appid>
+        public static bool IsChromiumWebAppAumid(IntPtr hwnd)
+        {
+            string aum = GetWindowAppUserModelId(hwnd);
+            if (string.IsNullOrEmpty(aum)) return false;
+            return aum.IndexOf("_crx_", StringComparison.OrdinalIgnoreCase) >= 0
+                || aum.IndexOf("_app_", StringComparison.OrdinalIgnoreCase) >= 0;
+        }
+
         public static bool TryResolveUrlFromFile(string path, out string url)
         {
             url = null;
@@ -387,8 +479,22 @@ namespace GroupPanelApp
                 if (tname.Contains("edge") || tname.Contains("chrome") || tname.Contains("firefox") || tname.Contains("browser") || tname.Contains("msedge_proxy"))
                     isBrowser = true;
 
+                // PWA / 网页应用（Chrome / Edge / Yandex 等）：快捷方式带 --app-id=xxx，必须保留为独立应用窗口，不能转成普通网址
+                string appId = NativeHelper.ExtractAppId(args ?? "");
+                if (!string.IsNullOrEmpty(appId))
+                {
+                    it.type = "app";
+                    it.path = file;
+                    it.args = "";
+                    it.trackExe = string.IsNullOrEmpty(target) ? "" : Path.GetFileNameWithoutExtension(target);
+                    it.track = true;
+                    it.appId = appId;
+                    return it;
+                }
+
+                bool isProxyLauncher = tname == "msedge_proxy" || tname == "chrome_proxy" || tname == "browser_proxy" || tname == "yandexbrowser_proxy";
                 System.Text.RegularExpressions.Match m = System.Text.RegularExpressions.Regex.Match(all, @"https?://[^\s\""'<>]+");
-                if (m.Success && !string.Equals(tname, "msedge_proxy", StringComparison.OrdinalIgnoreCase))
+                if (m.Success && !isProxyLauncher)
                 {
                     // 普通网页快捷方式直接走默认浏览器 URL
                     it.type = "url"; it.url = m.Groups[0].Value; it.track = false;
@@ -725,6 +831,17 @@ namespace GroupPanelApp
                                     if (string.IsNullOrEmpty(it.trackExe) && !string.IsNullOrEmpty(it.path))
                                         it.trackExe = Path.GetFileNameWithoutExtension(it.path);
                                 }
+                                // 旧配置兼容：自动补全网页应用 app-id（Chrome / Edge / Yandex 的 --app-id=xxx）
+                                if (string.IsNullOrEmpty(it.appId) && it.type == "app" && !string.IsNullOrEmpty(it.path) && it.path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase))
+                                {
+                                    try
+                                    {
+                                        string ra2, ric2;
+                                        NativeHelper.ResolveShortcutTarget(it.path, out ra2, out ric2);
+                                        it.appId = NativeHelper.ExtractAppId(ra2);
+                                    }
+                                    catch { }
+                                }
                             }
                         }
                         Groups = list; return;
@@ -787,6 +904,7 @@ namespace GroupPanelApp
                 string u = n.ToLowerInvariant();
                 if (u == "msedge_proxy") extra.Add("msedge");
                 else if (u == "chrome_proxy") extra.Add("chrome");
+                else if (u == "browser_proxy" || u == "yandexbrowser_proxy") extra.Add("browser");
                 else if (u == "weixin") extra.Add("WeChat");
             }
             foreach (string e in extra) names.Add(e);
@@ -838,7 +956,7 @@ namespace GroupPanelApp
         {
             if (string.IsNullOrEmpty(nm)) return false;
             string u = nm.ToLowerInvariant();
-            string[] shared = { "msedge", "msedge_proxy", "chrome", "chrome_proxy", "firefox", "360chrome", "360se", "qqbrowser", "sogouexplorer", "browser", "explorer" };
+            string[] shared = { "msedge", "msedge_proxy", "chrome", "chrome_proxy", "firefox", "360chrome", "360se", "qqbrowser", "sogouexplorer", "browser", "browser_proxy", "yandexbrowser", "yandexbrowser_proxy", "explorer" };
             foreach (string s in shared) if (u == s) return true;
             return false;
         }
@@ -891,10 +1009,55 @@ namespace GroupPanelApp
             catch { return true; } // 查询异常时保守视为普通窗口，绝不误隐藏
         }
 
+        // 读取分组项对应的网页应用 app-id（优先用已保存的 appId；老配置则从 .lnk 快捷方式参数中自动补解析）
+        private static Dictionary<string, KeyValuePair<DateTime, string>> _appIdCache = new Dictionary<string, KeyValuePair<DateTime, string>>(StringComparer.OrdinalIgnoreCase);
+        public static string GetItemAppId(ItemDef it)
+        {
+            if (it == null) return "";
+            if (!string.IsNullOrEmpty(it.appId)) return it.appId;
+            if (string.IsNullOrEmpty(it.path)) return "";
+            if (!it.path.EndsWith(".lnk", StringComparison.OrdinalIgnoreCase)) return "";
+            DateTime mtime = DateTime.MinValue;
+            try { mtime = File.GetLastWriteTimeUtc(it.path); } catch { }
+            KeyValuePair<DateTime, string> kv;
+            if (_appIdCache.TryGetValue(it.path, out kv) && kv.Key == mtime) return kv.Value;
+            string id = "";
+            try
+            {
+                string a, ic;
+                NativeHelper.ResolveShortcutTarget(it.path, out a, out ic);
+                id = NativeHelper.ExtractAppId(a);
+            }
+            catch { }
+            if (_appIdCache.Count > 500) _appIdCache.Clear();
+            _appIdCache[it.path] = new KeyValuePair<DateTime, string>(mtime, id);
+            return id;
+        }
+
+        // 窗口 AppUserModelID 是否包含该项的 app-id（Chromium 网页应用窗口 AUMID 形如 browser._crx_<appid> 等）
+        public static bool WindowMatchesItemAppId(ItemDef it, IntPtr h)
+        {
+            try
+            {
+                string appId = GetItemAppId(it);
+                if (string.IsNullOrEmpty(appId) || h == IntPtr.Zero) return false;
+                string aum = NativeHelper.GetWindowAppUserModelId(h);
+                if (string.IsNullOrEmpty(aum)) return false;
+                return aum.IndexOf(appId, StringComparison.OrdinalIgnoreCase) >= 0;
+            }
+            catch { return false; }
+        }
+
         public bool IsNoOmniboxPwaWindow(IntPtr h)
         {
             DateTime now = DateTime.Now;
             if (omniboxCache.ContainsKey(h) && (now - omniboxCache[h].Key).TotalSeconds < 600.0) return omniboxCache[h].Value;
+            // Chromium 网页应用窗口可直接用 AppUserModelID 判定（_crx_），无需跨进程 UIA 遍历，避免 Yandex / Win11 上 UIA 慢或异常导致卡顿
+            if (NativeHelper.IsChromiumWebAppAumid(h))
+            {
+                omniboxCache[h] = new KeyValuePair<DateTime, bool>(now, true);
+                return true;
+            }
             bool hasOmni = HasBrowserOmnibox(h);
             omniboxCache[h] = new KeyValuePair<DateTime, bool>(now, !hasOmni);
             return !hasOmni;
@@ -911,6 +1074,8 @@ namespace GroupPanelApp
             if (string.Equals(t, n, StringComparison.OrdinalIgnoreCase)) return true;
             if (t.StartsWith(n, StringComparison.OrdinalIgnoreCase)) return true;
             if (t.EndsWith(" - " + n, StringComparison.OrdinalIgnoreCase)) return true;
+            // Yandex 等网页应用窗口标题常把站点名放中间（如「Входящие — Яндекс Почта」），已确认是独立应用窗口时可包含匹配
+            if (t.IndexOf(n, StringComparison.OrdinalIgnoreCase) >= 0) return true;
             return false;
         }
 
@@ -943,9 +1108,14 @@ namespace GroupPanelApp
                 if (!IsUsableWindow(h)) continue;
                 if (inShared)
                 {
-                    // 已被标签栏托管的窗口一定是已确认过的 PWA 窗口，跳过缓慢的跨进程 UIA 地址栏探测
-                    if (!TabShellManager.IsManagedHwnd(h) && !IsNoOmniboxPwaWindow(h)) continue;
-                    if (!TitleMatchesPwaWindow(it, NativeHelper.GetWindowTextSafe(h))) continue;
+                    // 优先用窗口 AppUserModelID 精准匹配网页应用 app-id：不依赖标题，也不触发 UIA 地址栏探测（兼容 Yandex / Edge / Chrome / Win11）
+                    bool byApp = WindowMatchesItemAppId(it, h);
+                    if (!byApp)
+                    {
+                        // 已被标签栏托管的窗口一定是已确认过的 PWA 窗口，跳过缓慢的跨进程 UIA 地址栏探测
+                        if (!TabShellManager.IsManagedHwnd(h) && !IsNoOmniboxPwaWindow(h)) continue;
+                        if (!TitleMatchesPwaWindow(it, NativeHelper.GetWindowTextSafe(h))) continue;
+                    }
                 }
                 result.Add(h);
             }
@@ -995,7 +1165,7 @@ namespace GroupPanelApp
             {
                 uint pid; Win32.GetWindowThreadProcessId(h, out pid);
                 if (!pids.Contains(pid)) continue;
-                if (sharedPids.Contains(pid) && !TitleMatchesItem(it, NativeHelper.GetWindowTextSafe(h))) continue;
+                if (sharedPids.Contains(pid) && !TitleMatchesItem(it, NativeHelper.GetWindowTextSafe(h)) && !WindowMatchesItemAppId(it, h)) continue;
                 if (Win32.GetWindow(h, 4) != IntPtr.Zero) continue;
                 string cls = NativeHelper.GetClassNameSafe(h);
                 string cl = cls.ToLowerInvariant();
@@ -1037,6 +1207,7 @@ namespace GroupPanelApp
                 {
                     ItemDef res = NativeHelper.BuildItemFromFile(picked[0]);
                     it.path = res.path; it.trackExe = res.trackExe; it.track = res.track;
+                    it.appId = res.appId;
                     if (!string.IsNullOrEmpty(res.icon)) it.icon = res.icon;
                     if (string.IsNullOrEmpty(it.name)) it.name = res.name;
                     Save();
